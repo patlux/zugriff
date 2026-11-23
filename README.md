@@ -205,6 +205,21 @@ Most of the memory of an open palette is the window's Metal surfaces, the
 glyph atlas and AppKit itself. The `process` mode frees all of it and pays for
 that with the start of a new process at the next hot key.
 
+**Under load:** the main thread, which takes the hot key and draws the
+palette, runs at the quality of service for user interaction, as the main
+thread of an app does. A launch agent would otherwise get the default level,
+the same as a compiler. Measured with Zugriff 0.3.0 and 24 busy loops at the
+default level on the 12 cores, from the show command until the panel has the
+keyboard (median of 32):
+
+| Show | Default level | User interaction |
+| --- | --- | --- |
+| Window made again (`--unload-mode window`) | 25 ms | 15 ms |
+| Window loaded | 4.3 ms | 2.1 ms |
+
+Without load the two levels do not differ: 42 ms and 9–10 ms. That is longer
+than under load, probably because idle cores run at a lower clock.
+
 **Start:** the panel and the hot keys come first; the app scan, the icons and
 the emoji preferences load in the background after that. The palette is ready
 for the hot key 125–140 ms after launch.

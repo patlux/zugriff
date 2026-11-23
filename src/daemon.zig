@@ -16,6 +16,7 @@ const sync = @import("sync.zig");
 const agent = @import("agent.zig");
 const Catcher = @import("mac/catcher.zig").Catcher;
 const intelligence = @import("mac/intelligence.zig");
+const priority = @import("mac/priority.zig");
 
 const log = std.log.scoped(.zugriff);
 
@@ -51,6 +52,8 @@ pub const Daemon = struct {
         var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const exe_len = try std.process.executablePath(io, &exe_buf);
 
+        // The hot keys arrive on the main thread, which starts the UI process.
+        priority.interactive("Main Thread");
         intelligence.optOut();
         const app = try nanoui.App.create(
             init,

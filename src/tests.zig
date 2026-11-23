@@ -23,6 +23,7 @@ test {
     _ = @import("mac/insert.zig");
     _ = @import("mac/catcher.zig");
     _ = @import("mac/intelligence.zig");
+    _ = @import("mac/priority.zig");
     _ = @import("ui/theme.zig");
     _ = @import("ui/glyphs.zig");
     _ = @import("ui/tests_palette.zig");

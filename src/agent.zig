@@ -28,6 +28,7 @@ const launch = @import("mac/launch.zig");
 const panel = @import("mac/panel.zig");
 const catcher = @import("mac/catcher.zig");
 const intelligence = @import("mac/intelligence.zig");
+const priority = @import("mac/priority.zig");
 const Palette = ui_palette.Palette;
 const InsertSupport = ui_palette.InsertSupport;
 
@@ -139,6 +140,8 @@ pub const Agent = struct {
             return;
         }
 
+        // Before the threads start: they keep the default class.
+        priority.interactive("Main Thread");
         intelligence.optOut();
         const app = try nanoui.App.create(
             init,
