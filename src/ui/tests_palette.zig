@@ -360,6 +360,49 @@ test "a typed path opens the file and can be revealed" {
     try testing.expectEqualStrings(dir ++ "/notiz.txt", h.fake.nextActivation().?.open_path);
 }
 
+test "an escaped path opens the file it names" {
+    var h: Harness = undefined;
+    try h.init(&.{});
+    defer h.deinit();
+    const dir = "/tmp/zugriff-palette-escaped";
+    const file = dir ++ "/Application Support/Bild (1).png";
+    try std.Io.Dir.cwd().createDirPath(testing.io, "/private" ++ dir ++ "/Application Support");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, "/private" ++ dir) catch {};
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = file, .data = "zugriff" });
+    h.typeText(dir ++ "/Application\\ Support/Bild\\ \\(1\\).png");
+    // The row shows the path the text names, not the text.
+    try testing.expect(h.t.hasText("Bild (1).png"));
+    try testing.expect(h.t.hasText(file));
+    h.chord(.{ .key = S.enter, .cmd = true });
+    try testing.expectEqualStrings(file, h.fake.nextActivation().?.reveal_path);
+    h.enter();
+    try testing.expectEqualStrings(file, h.fake.nextActivation().?.open_path);
+}
+
+test "a pasted path opens the file, quoted or as file URL, with its line break" {
+    var h: Harness = undefined;
+    try h.init(&.{});
+    defer h.deinit();
+    const dir = "/tmp/zugriff-palette-pasted";
+    const file = dir ++ "/Application Support/Bild (1).png";
+    try std.Io.Dir.cwd().createDirPath(testing.io, "/private" ++ dir ++ "/Application Support");
+    defer std.Io.Dir.cwd().deleteTree(testing.io, "/private" ++ dir) catch {};
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = file, .data = "zugriff" });
+    for ([_][]const u8{
+        dir ++ "/Application\\ Support/Bild\\ \\(1\\).png\n",
+        "'" ++ dir ++ "/Application Support/Bild (1).png'\r\n",
+        "file://" ++ dir ++ "/Application%20Support/Bild%20(1).png\n",
+    }) |clip| {
+        h.clear();
+        h.paste(clip);
+        try testing.expect(h.t.hasText(file));
+        // Nothing opens before ↵.
+        try testing.expect(h.fake.nextActivation() == null);
+        h.enter();
+        try testing.expectEqualStrings(file, h.fake.nextActivation().?.open_path);
+    }
+}
+
 test "a typed web address opens the browser and cannot be revealed" {
     var h: Harness = undefined;
     try h.init(&.{});

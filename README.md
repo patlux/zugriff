@@ -54,6 +54,10 @@ Details and the measuring method are in [Performance](#performance).
 ### Open files and addresses
 
 - A path that starts with `/` or `~/` opens the file or folder.
+- Paths also count as tools copy them: escaped for the shell
+  (`/Users/me/Library/Application\ Support/…`), in single or double quotes, or as a
+  `file://` URL (`file:///Users/me/Application%20Support/…`). The row shows the path itself;
+  text that exists as typed wins, since a file name may contain a backslash.
 - An `http://` or `https://` address opens in the default browser.
 
 ### Calculate
