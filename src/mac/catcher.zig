@@ -89,12 +89,20 @@ pub const Catcher = struct {
     /// In front and keeping keys, until `take`.
     catching: bool = false,
 
-    /// Main thread: an empty buffer, and the panel in front with the keys.
-    pub fn begin(c: *Catcher) void {
+    /// Main thread: an empty buffer that keeps keys from now on. `front`
+    /// brings them in.
+    pub fn arm(c: *Catcher) void {
         c.mutex.lock();
         c.len = 0;
         c.catching = true;
         c.mutex.unlock();
+    }
+
+    /// Main thread, after `arm`: the panel in front with the keys. Making
+    /// it takes about 20 ms the first time and 4 ms later. Not when the keys
+    /// were taken meanwhile: the panel would stay in front.
+    pub fn front(c: *Catcher) void {
+        if (!c.isCatching()) return;
         const p = c.panel orelse c.make();
         objc.msg(void, p, "makeKeyAndOrderFront:", .{@as(?objc.Object, null)});
     }
@@ -280,6 +288,23 @@ test "delete takes back a whole character or special key" {
     try std.testing.expectEqual(@as(usize, 0), lastTokenStart(""));
     try std.testing.expectEqual(@as(usize, 1), lastTokenStart("a" ++ [_]u8{ mods_prefix + 4, 1 }));
     try std.testing.expectEqual(@as(usize, 1), lastTokenStart("a" ++ [_]u8{2}));
+}
+
+test "an armed catcher keeps keys until they are taken" {
+    var c: Catcher = .{};
+    try std.testing.expect(!c.isCatching());
+    c.key(4, 0, "h"); // not armed: dropped
+    c.arm();
+    try std.testing.expect(c.isCatching());
+    c.key(14, 0, "e");
+    var out: [max_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("e", c.take(&out));
+    // Taken: `front` then leaves the panel out.
+    try std.testing.expect(!c.isCatching());
+    // Armed again, the buffer starts empty.
+    c.key(15, 0, "r");
+    c.arm();
+    try std.testing.expectEqualStrings("", c.take(&out));
 }
 
 test "a second hot key during the start closes the palette" {

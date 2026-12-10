@@ -156,11 +156,15 @@ pub const Daemon = struct {
                     return log.info("UI-Prozess startet noch; {t} übergangen", .{c});
                 }
                 // Nothing on screen: a toggle shows. Keys typed until the UI
-                // process has the keyboard go to the catcher, not the app in front.
-                d.catcher.begin();
+                // process has the keyboard go to the catcher, not the app in
+                // front. The UI process starts before the catcher's panel
+                // comes to the front: that takes 20 ms the first time, which
+                // the start does not wait for.
+                d.catcher.arm();
+                if (!d.spawn(if (c == .toggle) .show else c)) return d.catcher.end();
+                d.catcher.front();
                 d.catch_started_ms = agent.nowMs(d);
                 nanoui.App.after(catch_timeout_ms, d, endStaleCatch);
-                d.spawn(if (c == .toggle) .show else c);
             },
         }
     }
@@ -211,7 +215,8 @@ pub const Daemon = struct {
         return false;
     }
 
-    fn spawn(d: *Daemon, then: control.Command) void {
+    /// Starts the UI process, which shows `then`. False when it did not start.
+    fn spawn(d: *Daemon, then: control.Command) bool {
         var secs_buf: [16]u8 = undefined;
         const secs = std.mem.print(&secs_buf, "{d}", .{d.settings.unload_after_s orelse 0}) catch unreachable;
         const all = [_][]const u8{
@@ -230,10 +235,11 @@ pub const Daemon = struct {
         const argv = if (d.settings.chosen_language != null) all[0..] else all[0 .. all.len - 2];
         const started_us = agent.nowUs();
         d.child = std.process.spawn(d.io, .{ .argv = argv }) catch |e| {
-            d.catcher.end();
-            return log.err("UI-Prozess lässt sich nicht starten: {t}", .{e});
+            log.err("UI-Prozess lässt sich nicht starten: {t}", .{e});
+            return false;
         };
         log.info("UI-Prozess gestartet (pid {d}) in {d} µs", .{ d.child.?.id.?, agent.nowUs() - started_us });
+        return true;
     }
 };
 
