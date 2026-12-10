@@ -20,6 +20,7 @@ pub const Recorded = union(enum) {
     request_insert_permission,
     emoji_prefs: core.emoji.Prefs,
     help_seen,
+    icons_lost,
     quit,
 };
 
@@ -49,6 +50,7 @@ pub const Fake = struct {
             .request_insert_permission => .request_insert_permission,
             .emoji_prefs => |p| .{ .emoji_prefs = p },
             .help_seen => .help_seen,
+            .icons_lost => .icons_lost,
             .quit => .quit,
         };
         f.events.append(a, r) catch unreachable;
@@ -492,6 +494,153 @@ test "rendered icons stay and find their app after a newer list" {
     try testing.expect(try h.palette.setIcon(zed, .{ .path = "/tmp/zed.png", .png = "png" }));
     try testing.expectEqualStrings("/tmp/zed.png", h.palette.catalog.items[2].icon.?.path);
     try testing.expect(h.palette.catalog.items[1].icon == null);
+}
+
+/// A 2×2 picture as a PNG file's bytes, owned by the caller.
+fn tinyPng() ![]u8 {
+    var px: [16]u8 = @splat(255);
+    return ui.png.encode(testing.allocator, .{ .bytes = &px, .width = 2, .height = 2 });
+}
+
+/// Whether a row shows `title`'s monogram instead of an icon.
+fn hasMonogram(h: *Harness, title: []const u8) bool {
+    return h.t.hasText(title[0..1]);
+}
+
+test "the same app list is recognised before anything is copied" {
+    const apps = Apps.init(&.{ "Zoom", "Zotero" });
+    defer apps.deinit();
+    const again = Apps.init(&.{ "Zoom", "Zotero" });
+    defer again.deinit();
+    const fewer = Apps.init(&.{"Zoom"});
+    defer fewer.deinit();
+    const more = Apps.init(&.{ "Zoom", "Zotero", "Zulip" });
+    defer more.deinit();
+    var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+    var fake: Fake = .{ .arena = .init(testing.allocator) };
+    defer fake.arena.deinit();
+    var p: Palette = .init(failing.allocator(), testing.io, null, .both(.de), fake.host());
+    defer p.deinit();
+    try testing.expect(try p.setCatalog(apps.items));
+    // From here on every allocation fails: the same list needs none.
+    failing.fail_index = failing.alloc_index;
+    try testing.expect(!try p.setCatalog(again.items));
+    try testing.expect(!try p.setCatalog(apps.items));
+    try testing.expectError(error.OutOfMemory, p.setCatalog(fewer.items));
+    try testing.expectError(error.OutOfMemory, p.setCatalog(more.items));
+    failing.fail_index = std.math.maxInt(usize);
+    try testing.expect(try p.setCatalog(more.items));
+    try testing.expect(!try p.setCatalog(more.items));
+    try testing.expect(try p.setCatalog(fewer.items));
+}
+
+test "an icon file is read when its row comes on screen" {
+    const png = try tinyPng();
+    defer testing.allocator.free(png);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const dir = try a.print("/tmp/zugriff-rowicons-{d}", .{std.c.getpid()});
+    try std.Io.Dir.cwd().createDirPath(io, dir);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    // Forty apps: eight rows fit the panel. Each has its icon in a file;
+    // the first carries its bytes, as the first rows of a scanned list do.
+    var items: [40]Item = undefined;
+    for (&items, 0..) |*it, i| {
+        const file = try a.print("{s}/{d}.png", .{ dir, i });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = png });
+        it.* = app(try a.print("App {d:0>2}", .{i}));
+        it.icon = .{ .path = file, .png = if (i == 0) png else null };
+    }
+    defer for (items) |it| testing.allocator.free(it.action.launch_application);
+    var h: Harness = undefined;
+    try h.init(&items);
+    defer h.deinit();
+
+    // The rows nanoui built have read their files, the others have not.
+    const shown = h.palette.icon_files.count();
+    try testing.expect(shown >= 7 and shown < 20);
+    try testing.expect(!hasMonogram(&h, "App 00"));
+    try testing.expect(h.palette.icon_files.map.contains(items[1].icon.?.path));
+    try testing.expect(!h.palette.icon_files.map.contains(items[0].icon.?.path));
+    try testing.expect(!h.palette.icon_files.map.contains(items[39].icon.?.path));
+    // A file that goes while its row is on screen: the row keeps its picture.
+    try std.Io.Dir.cwd().deleteFile(io, items[1].icon.?.path);
+    h.t.frame();
+    try testing.expect(!hasMonogram(&h, "App 01"));
+    try testing.expect(h.palette.icon_files.count() <= shown);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = items[1].icon.?.path, .data = png });
+
+    // Further down, more files are read; a search reads its hits'.
+    for (0..20) |_| h.down();
+    try testing.expect(h.palette.icon_files.count() > shown);
+    try testing.expect(!h.palette.icon_files.map.contains(items[39].icon.?.path));
+    h.typeText("39");
+    try testing.expectEqual(@as(usize, 1), h.palette.resultCount());
+    try testing.expect(h.palette.icon_files.map.contains(items[39].icon.?.path));
+    try testing.expect(!hasMonogram(&h, "App 39"));
+
+    // Closed, the palette keeps a few; unloaded, none.
+    try h.reopenAfter(1);
+    try testing.expect(h.palette.icon_files.count() <= 16 + 15);
+    h.palette.unloaded();
+    try testing.expectEqual(@as(usize, 0), h.palette.icon_files.count());
+    for (h.fake.take()) |e| try testing.expect(e != .icons_lost);
+}
+
+test "an icon whose file is gone falls back to the monogram and asks for a new one" {
+    const png = try tinyPng();
+    defer testing.allocator.free(png);
+    const apps = Apps.init(&.{ "Arc", "Zed" });
+    defer apps.deinit();
+    var buf: [64]u8 = undefined;
+    const file = try std.mem.print(&buf, "/tmp/zugriff-lost-icon-{d}.png", .{std.c.getpid()});
+    apps.items[0].icon = .{ .path = "/tmp/zugriff-no-such-icon.png" };
+    apps.items[1].icon = .{ .path = file };
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = file, .data = png });
+    defer std.Io.Dir.cwd().deleteFile(testing.io, file) catch {};
+    var h: Harness = undefined;
+    try h.init(apps.items);
+    defer h.deinit();
+
+    try testing.expect(hasMonogram(&h, "Arc") and !hasMonogram(&h, "Zed"));
+    var lost: usize = 0;
+    for (h.fake.take()) |e| {
+        if (e == .icons_lost) lost += 1;
+    }
+    try testing.expect(lost >= 1);
+    const pending = try h.palette.pendingIcons(testing.allocator);
+    defer testing.allocator.free(pending);
+    try testing.expectEqual(@as(usize, 1), pending.len);
+    try testing.expectEqualStrings("/Applications/Arc.app", pending[0]);
+    // Asked once: the next frames do not ask again.
+    h.t.frame();
+    for (h.fake.take()) |e| try testing.expect(e != .icons_lost);
+    // The new icon arrives and replaces the monogram.
+    try testing.expect(try h.palette.setIcon("/Applications/Arc.app", .{ .path = file }));
+    h.t.frame();
+    try testing.expect(!hasMonogram(&h, "Arc"));
+}
+
+test "a rendered icon keeps its bytes only in the first rows" {
+    var titles: [palette_mod.icons_in_memory + 2][]const u8 = undefined;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (&titles, 0..) |*t, i| t.* = try arena.allocator().print("App {d:0>2}", .{i});
+    const apps = Apps.init(&titles);
+    defer apps.deinit();
+    var h: Harness = undefined;
+    try h.init(apps.items);
+    defer h.deinit();
+    const first = apps.items[0].action.launch_application;
+    const last = apps.items[titles.len - 1].action.launch_application;
+    try testing.expect(try h.palette.setIcon(first, .{ .path = "/tmp/first.png", .png = "png" }));
+    try testing.expect(try h.palette.setIcon(last, .{ .path = "/tmp/last.png", .png = "png" }));
+    try testing.expectEqualStrings("png", h.palette.catalog.items[0].icon.?.png.?);
+    try testing.expectEqualStrings("/tmp/last.png", h.palette.catalog.items[titles.len - 1].icon.?.path);
+    try testing.expect(h.palette.catalog.items[titles.len - 1].icon.?.png == null);
 }
 
 test "a typed task copies its result in three formats" {

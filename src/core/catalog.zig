@@ -65,15 +65,7 @@ pub const Catalog = struct {
     /// Attaches an icon to one row; unknown indices are ignored.
     pub fn setIcon(c: *Catalog, index: usize, icon: Icon) !void {
         if (index >= c.items.len) return;
-        const a = c.arena.allocator();
-        c.items[index].icon = .{ .path = try a.dupe(u8, icon.path), .png = try a.dupe(u8, icon.png) };
-    }
-
-    /// Whether both hold the same rows in the same order.
-    pub fn sameItems(c: Catalog, other: Catalog) bool {
-        if (c.items.len != other.items.len) return false;
-        for (c.items, other.items) |a, b| if (!a.eql(b)) return false;
-        return true;
+        c.items[index].icon = try icon.dupe(c.arena.allocator());
     }
 
     /// The matching rows, best first; the caller frees the slice.

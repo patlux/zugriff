@@ -68,7 +68,8 @@ const restore_delay_ms = 600;
 /// the blocking work below one frame, so the palette keeps reacting.
 const icons_per_batch = 6;
 const icon_batch_pause_ms = 2;
-/// Icon cache files older than this are removed after the first scan.
+/// Icon cache files older than this that no installed app shows are removed
+/// after the first scan.
 const icon_max_age_s = 30 * 24 * 60 * 60;
 /// A show within this long of the last scan request does not ask again.
 const rescan_gap_ms = 2000;
@@ -82,6 +83,7 @@ const Deferred = union(enum) {
     copy: []u8,
     insert: []u8,
     request_insert_permission,
+    icons_lost,
     quit,
 };
 
@@ -114,8 +116,15 @@ pub const Agent = struct {
     /// Apps whose icons are still to be rendered, owned.
     icon_queue: std.ArrayList([]u8) = .empty,
     icon_pass_running: bool = false,
+    /// Icon cache files AppKit could not render, owned. The name holds the
+    /// bundle and when it was modified, so an updated app is tried again.
+    icon_failures: std.StringHashMapUnmanaged(void) = .empty,
     scanner: app_scan.Scanner(apps.List) = undefined,
     scanning: bool = false,
+    /// The scan thread's: what the last scan read, to skip the next one
+    /// while nothing changed, and whether the icon cache was tidied.
+    watcher: apps.Watcher = undefined,
+    icons_pruned: bool = false,
     /// The newest app list from the scan thread, for the main thread.
     inbox_mutex: sync.Mutex = .{},
     inbox: ?apps.List = null,
@@ -177,6 +186,7 @@ pub const Agent = struct {
             try agent.server.?.spawn();
         }
         // Content next, off the main thread.
+        agent.watcher = .init(gpa);
         agent.scanner = .{ .ctx = agent, .scan = scan, .deliver = delivered };
         try agent.scanner.start();
         agent.scanning = true;
@@ -204,13 +214,19 @@ pub const Agent = struct {
     /// After the run loop: background work ends, the last preferences are
     /// written, the clipboard gets its old items back and the socket goes.
     fn shutdown(a: *Agent) void {
-        if (a.scanning) a.scanner.stop();
+        if (a.scanning) {
+            a.scanner.stop();
+            a.watcher.deinit();
+        }
         if (a.prefs_writer) |*w| w.stop();
         if (a.server) |*s| s.unlink();
         if (a.staged) |s| _ = s.restore();
         if (a.inbox) |*list| list.deinit();
         for (a.icon_queue.items) |path| a.gpa.free(path);
         a.icon_queue.deinit(a.gpa);
+        var failures = a.icon_failures.keyIterator();
+        while (failures.next()) |file| a.gpa.free(file.*);
+        a.icon_failures.deinit(a.gpa);
         a.commands.deinit(a.gpa);
         for (a.deferred.items) |d| switch (d) {
             .activate => |action| freeAction(a.gpa, action),
@@ -479,6 +495,7 @@ pub const Agent = struct {
                 if (a.help_seen_file) |file| help_seen.markInBackground(a.io, file);
                 return;
             },
+            .icons_lost => .icons_lost,
             .dismiss => .dismiss,
             .activate => |action| .{ .activate = dupeAction(a.gpa, action) catch return },
             .copy => |t| .{ .copy = a.gpa.dupe(u8, t) catch return },
@@ -521,6 +538,10 @@ pub const Agent = struct {
                 a.hide("Erlaubnis");
                 log.info("Bedienungshilfen-Erlaubnis angefragt", .{});
                 insert.requestTrust();
+            },
+            .icons_lost => {
+                log.info("App-Icons fehlen im Cache und werden neu gezeichnet", .{});
+                a.queuePendingIcons();
             },
             .quit => a.app.quit(),
         };
@@ -567,14 +588,27 @@ pub const Agent = struct {
 
     // The app list.
 
+    /// On the scan thread. Null, and nothing for the main thread to do,
+    /// while the installed apps are the ones of the last list.
     fn scan(ctx: *anyopaque) ?apps.List {
         const a: *Agent = @ptrCast(@alignCast(ctx));
         const started = nowUs();
-        const list = apps.discover(a.gpa, a.io, a.home) catch |e| {
+        var list = (a.watcher.poll(a.io, a.home) catch |e| {
             log.err("App-Suche fehlgeschlagen: {t}", .{e});
             return null;
+        }) orelse {
+            log.debug("App-Suche: nichts geändert ({d} µs)", .{nowUs() - started});
+            return null;
         };
-        log.info("App-Suche: {d} Apps in {d} ms", .{ list.items.len, @divTrunc(nowUs() - started, 1000) });
+        // The rows a show lists first bring their icons' bytes along.
+        const first = list.items[0..@min(list.items.len, ui_palette.icons_in_memory)];
+        icons.preload(list.arena.allocator(), a.io, first);
+        log.info("App-Suche: {d} Apps in {d} µs", .{ list.items.len, nowUs() - started });
+        // Once, with the first list: it says which icon files are in use.
+        if (!a.icons_pruned) {
+            a.icons_pruned = true;
+            a.pruneIcons(list.items);
+        }
         return list;
     }
 
@@ -615,8 +649,6 @@ pub const Agent = struct {
                 a.playTyped(held[0..n]);
             }
             log.info("installierte Apps geladen: {d}, ohne Icon {d}", .{ list.items.len, missing.len });
-            const t = std.Thread.spawn(.{}, pruneIcons, .{a}) catch null;
-            if (t) |th| th.detach();
         } else if (changed) {
             log.info("App-Liste aktualisiert: {d}, ohne Icon {d}", .{ list.items.len, missing.len });
         } else return;
@@ -636,11 +668,17 @@ pub const Agent = struct {
         };
     }
 
-    fn pruneIcons(a: *Agent) void {
+    /// On the scan thread: removes the icon files of app versions that are
+    /// gone. The icons `items` show stay.
+    fn pruneIcons(a: *Agent, items: []const core.Item) void {
         var arena: std.heap.ArenaAllocator = .init(a.gpa);
         defer arena.deinit();
-        const removed = icons.pruneCache(arena.allocator(), a.io, a.home, icon_max_age_s) catch 0;
-        if (removed > 0) log.debug("Icon-Cache aufgeräumt: {d}", .{removed});
+        var in_use: icons.InUse = .empty;
+        for (items) |it| if (it.icon) |icon| {
+            in_use.put(arena.allocator(), std.Io.Dir.path.basename(icon.path), {}) catch return;
+        };
+        const removed = icons.pruneCache(arena.allocator(), a.io, a.home, icon_max_age_s, &in_use) catch 0;
+        if (removed > 0) log.info("Icon-Cache aufgeräumt: {d} alte Dateien", .{removed});
     }
 
     fn queuePendingIcons(a: *Agent) void {
@@ -671,8 +709,12 @@ pub const Agent = struct {
         while (n < icons_per_batch and a.icon_queue.items.len > 0) : (n += 1) {
             const path = a.icon_queue.orderedRemove(0);
             defer a.gpa.free(path);
+            // A bundle AppKit could not draw is not drawn again as it is.
+            const file = icons.cachePath(arena.allocator(), a.io, a.home, path) catch null;
+            if (file) |f| if (a.icon_failures.contains(f)) continue;
             const icon = icons.render(arena.allocator(), a.io, a.home, path) catch |e| {
-                log.debug("kein App-Icon für {s}: {t}", .{ path, e });
+                log.info("kein App-Icon für {s}: {t}", .{ path, e });
+                if (file) |f| a.rememberIconFailure(f);
                 continue;
             };
             any = (a.palette.setIcon(path, icon) catch false) or any;
@@ -684,6 +726,11 @@ pub const Agent = struct {
             a.icon_pass_running = false;
             log.info("App-Icons geladen", .{});
         }
+    }
+
+    fn rememberIconFailure(a: *Agent, file: []const u8) void {
+        const owned = a.gpa.dupe(u8, file) catch return;
+        a.icon_failures.put(a.gpa, owned, {}) catch a.gpa.free(owned);
     }
 
     // The emoji preferences and the help marker.

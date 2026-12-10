@@ -54,10 +54,20 @@ pub const Action = union(enum) {
     }
 };
 
-/// A rendered row icon: the PNG in the cache and its bytes.
+/// A rendered row icon: the PNG file in the cache, which also names it.
 pub const Icon = struct {
     path: []const u8,
-    png: []const u8,
+    /// The file's bytes, where they are held in memory: the first rows of
+    /// the app list, a test's icons. Null: whoever draws the row reads
+    /// `path` when the row comes on screen.
+    png: ?[]const u8 = null,
+
+    pub fn dupe(icon: Icon, gpa: std.mem.Allocator) !Icon {
+        return .{
+            .path = try gpa.dupe(u8, icon.path),
+            .png = if (icon.png) |bytes| try gpa.dupe(u8, bytes) else null,
+        };
+    }
 };
 
 /// A single searchable palette row.
@@ -91,7 +101,7 @@ pub const Item = struct {
             .title = try gpa.dupe(u8, it.title),
             .subtitle = try gpa.dupe(u8, it.subtitle),
             .keywords = keywords,
-            .icon = if (it.icon) |ic| .{ .path = try gpa.dupe(u8, ic.path), .png = try gpa.dupe(u8, ic.png) } else null,
+            .icon = if (it.icon) |ic| try ic.dupe(gpa) else null,
             .action = try it.action.dupe(gpa),
         };
     }

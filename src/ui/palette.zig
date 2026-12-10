@@ -16,6 +16,7 @@ const emoji_view = @import("emoji_view.zig");
 const help_view = @import("help_view.zig");
 const texts = @import("texts.zig");
 const Glyphs = @import("glyphs.zig").Glyphs;
+const IconFiles = @import("icon_files.zig").IconFiles;
 
 /// The picture atlas starts at 512² (1 MB) instead of nanoui's 2048²
 /// (16 MB); nanoui doubles it when one frame needs more, as the emoji grid
@@ -35,6 +36,19 @@ fn limitPictures(c: *ui.Context) void {
 const glyphs_max = 256;
 const glyphs_kept = 192;
 const glyphs_kept_closed = 96;
+/// The app list holds the PNG bytes of its first rows itself, so the rows a
+/// show lists draw without reading a file: eight fit the panel, and nanoui
+/// builds up to fifteen (a new window's first frame takes the panel's whole
+/// height for the list's, plus four rows of overscan). Whoever makes the
+/// list reads them (`mac/icons.zig`, `preload`).
+pub const icons_in_memory = 16;
+/// Icon files read for the rows further down (a few KB each): at most
+/// `icon_files_max`, trimmed to `icon_files_kept`; `icon_files_kept_closed`
+/// stay while the palette is closed, for a calculation that comes back
+/// with the rows it had.
+const icon_files_max = 64;
+const icon_files_kept = 48;
+const icon_files_kept_closed = 16;
 const Action = core.Action;
 const Item = core.Item;
 const Catalog = core.Catalog;
@@ -68,6 +82,9 @@ pub const Event = union(enum) {
     emoji_prefs: core.emoji.Prefs,
     /// The help was opened for the first time; the footer tip is done.
     help_seen,
+    /// An app's icon file is gone from the cache; the app is among the
+    /// `pendingIcons` again.
+    icons_lost,
     quit,
 };
 
@@ -118,6 +135,8 @@ pub const Palette = struct {
     help: help_view.State = .{},
     /// Colour emoji, drawn once each.
     glyphs: Glyphs,
+    /// The icon files of the rows on screen.
+    icon_files: IconFiles,
     /// For the strings of one frame's direct target detection.
     scratch: std.heap.ArenaAllocator,
 
@@ -133,6 +152,7 @@ pub const Palette = struct {
             .catalog = .empty(gpa),
             .calc = .init(gpa, locale),
             .glyphs = .init(gpa),
+            .icon_files = .init(gpa, io),
             .scratch = .init(gpa),
         };
         p.query.focus();
@@ -149,6 +169,7 @@ pub const Palette = struct {
         p.calc.deinit();
         p.emoji.deinit(p.gpa);
         p.glyphs.deinit();
+        p.icon_files.deinit();
         p.scratch.deinit();
         p.* = undefined;
     }
@@ -178,6 +199,8 @@ pub const Palette = struct {
     /// rows only when apps came, went or changed, and then keep the query,
     /// the calculator and the selected app. Returns whether anything changed.
     pub fn setCatalog(p: *Palette, apps: []const Item) !bool {
+        // Compared before anything is copied: most lists are the one on screen.
+        if (!p.loading and p.sameApps(apps)) return false;
         var next = try withCommands(p.gpa, apps, p.lang);
         errdefer next.deinit();
         if (p.loading) {
@@ -187,11 +210,20 @@ pub const Palette = struct {
             try p.refresh();
             return true;
         }
-        if (p.catalog.sameItems(next)) {
-            next.deinit();
-            return false;
-        }
         try p.replaceAppRows(next);
+        return true;
+    }
+
+    /// Whether `apps` are the catalog's rows before its own commands.
+    fn sameApps(p: *const Palette, apps: []const Item) bool {
+        const rows = p.catalog.items;
+        var n: usize = 0;
+        for (apps) |it| {
+            if (it.action.isCommand()) continue;
+            if (n >= rows.len or !rows[n].eql(it)) return false;
+            n += 1;
+        }
+        for (rows[n..]) |row| if (!row.action.isCommand()) return false;
         return true;
     }
 
@@ -225,13 +257,15 @@ pub const Palette = struct {
 
     /// Attaches a rendered icon to its app, by bundle path, unless the app
     /// has one already. The icons go into the app list itself, so the next
-    /// show keeps them. Returns whether a row changed.
+    /// show keeps them; its bytes only for the first rows (`icons_in_memory`).
+    /// Returns whether a row changed.
     pub fn setIcon(p: *Palette, app: []const u8, icon: core.Icon) !bool {
         for (p.catalog.items, 0..) |it, i| {
             if (it.icon != null) continue;
             switch (it.action) {
                 .launch_application => |path| if (std.mem.eql(u8, path, app)) {
-                    try p.catalog.setIcon(i, icon);
+                    const kept: core.Icon = if (i < icons_in_memory) icon else .{ .path = icon.path };
+                    try p.catalog.setIcon(i, kept);
                     return true;
                 },
                 else => {},
@@ -289,12 +323,14 @@ pub const Palette = struct {
     /// The panel was closed to free memory; its window and caches go.
     pub fn unloaded(p: *Palette) void {
         p.glyphs.trim(0);
+        p.icon_files.trim(0);
     }
 
     /// The panel is closing. A result on screen goes into the history.
     pub fn closed(p: *Palette, now_ms: i64) !void {
         // The emoji the next open shows first are among the recent ones.
         p.glyphs.trim(glyphs_kept_closed);
+        p.icon_files.trim(icon_files_kept_closed);
         try p.calc.closed(now_ms);
     }
 
@@ -710,6 +746,7 @@ pub const Palette = struct {
     fn build(p: *Palette, c: *ui.Context) !void {
         // Between frames: nanoui painted the last one, this one draws nothing yet.
         if (p.glyphs.count() > glyphs_max) p.glyphs.trim(glyphs_kept);
+        if (p.icon_files.count() > icon_files_max) p.icon_files.trim(icon_files_kept);
         limitPictures(c);
         try p.keys(c);
         const root = ui.div(c).column().sizeFull().bg(theme.background);
@@ -785,7 +822,8 @@ pub const Palette = struct {
     }
 
     fn hitRow(p: *Palette, c: *ui.Context, index: usize) void {
-        const it = p.visibleCatalog().items[p.results[index].index];
+        const at = p.results[index].index;
+        const it = p.visibleCatalog().items[at];
         const selected = p.selected == index + p.hitOffset();
         const row = ui.div(c).row().wFull().h(theme.row_height).px(16).gap(12).itemsCenter().control();
         defer row.end();
@@ -794,7 +832,7 @@ pub const Palette = struct {
         switch (it.action) {
             .open_help => help_view.symbolTile(c, help_view.query, true),
             .open_emoji_picker => commandTile(p, c, emoji_command_glyph),
-            else => iconTile(c, it),
+            else => p.iconTile(c, at, it),
         }
         {
             const col = ui.div(c).column().grow().minW(0).gap(1);
@@ -803,6 +841,34 @@ pub const Palette = struct {
             ui.text(c, it.subtitle, .{ .size = 11, .line_height = 14, .color = theme.muted, .truncate = .ellipsis });
         }
         if (selected) selectionBar(c, 16, 11);
+    }
+
+    /// The app's icon, or its monogram while it has none. `at` is the
+    /// item's place in the catalog on screen.
+    fn iconTile(p: *Palette, c: *ui.Context, at: usize, it: Item) void {
+        const icon = it.icon orelse return monogram(c, it.title);
+        const png = p.icon_files.bytes(icon) orelse {
+            // The file left the cache (cleared by hand, say): the app shows
+            // its monogram and asks for a new icon.
+            if (p.direct == null) {
+                p.catalog.items[at].icon = null;
+                p.emit(.icons_lost);
+            }
+            return monogram(c, it.title);
+        };
+        const box = ui.div(c).size(theme.row_icon_size, theme.row_icon_size).center();
+        defer box.end();
+        // An unreadable PNG falls back to the monogram.
+        if (ui.image(
+            c,
+            .{
+                .key = icon.path,
+                .bytes = png,
+                .box = .{ .w = theme.row_icon_size, .h = theme.row_icon_size },
+                .radius = 0,
+            },
+        )) return;
+        monogramText(c, it.title);
     }
 
     fn emptyState(p: *Palette, c: *ui.Context) void {
@@ -902,25 +968,6 @@ pub fn commandTile(p: *Palette, c: *ui.Context, glyph: []const u8) void {
     const tile = ui.div(c).size(theme.row_icon_size, theme.row_icon_size).rounded(7).bg(theme.surface).center();
     defer tile.end();
     p.glyphs.draw(c, glyph, 18);
-}
-
-fn iconTile(c: *ui.Context, it: Item) void {
-    if (it.icon) |icon| {
-        const box = ui.div(c).size(theme.row_icon_size, theme.row_icon_size).center();
-        defer box.end();
-        // An unreadable PNG falls back to the monogram.
-        if (ui.image(
-            c,
-            .{
-                .key = icon.path,
-                .bytes = icon.png,
-                .box = .{ .w = theme.row_icon_size, .h = theme.row_icon_size },
-                .radius = 0,
-            },
-        )) return;
-        return monogramText(c, it.title);
-    }
-    monogram(c, it.title);
 }
 
 fn monogram(c: *ui.Context, title: []const u8) void {

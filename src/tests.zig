@@ -16,6 +16,7 @@ test {
     _ = @import("emoji_prefs.zig");
     _ = @import("help_seen.zig");
     _ = @import("mac/apps.zig");
+    _ = @import("mac/plist.zig");
     _ = @import("mac/icons.zig");
     _ = @import("mac/hotkey.zig");
     _ = @import("mac/launch.zig");
@@ -26,6 +27,7 @@ test {
     _ = @import("mac/priority.zig");
     _ = @import("ui/theme.zig");
     _ = @import("ui/glyphs.zig");
+    _ = @import("ui/icon_files.zig");
     _ = @import("ui/tests_palette.zig");
     _ = @import("ui/tests_emoji.zig");
     _ = @import("ui/help_view.zig");

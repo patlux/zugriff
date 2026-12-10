@@ -8,16 +8,23 @@
 //! The rendered icon is a 64 px PNG in `~/Library/Caches/zugriff/icons`, named
 //! exactly as the Rust version named it.
 //! `cached` answers from the file system alone, so the scan thread can
-//! deliver icons without touching AppKit.
+//! deliver icons without touching AppKit. It only says where the file is:
+//! the bytes are read when a row needs them (`read`), so the app list does
+//! not hold every icon in memory.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const objc = nanoui.objc;
-const Icon = @import("../core.zig").Icon;
+const core = @import("../core.zig");
+const Icon = core.Icon;
+const Item = core.Item;
 const files = @import("../files.zig");
 
 /// Side length of the cached PNG in pixels: the row icon is 26 points, so
 /// this covers a Retina display with room for the rounded corners.
 pub const pixels = 64;
+
+/// No icon file is larger: a 64 px PNG has a few kilobytes.
+const max_png_bytes = 1 << 20;
 
 /// Part of the cache key. Bump it when the rendered icon should look different.
 const cache_version: u64 = 1;
@@ -34,10 +41,16 @@ fn cacheDirectory(a: std.mem.Allocator, home: ?[]const u8) !?[]const u8 {
 
 /// The cache file for the current version of `app`: the bundle's
 /// modification time is part of the key, so an update gets a new icon.
-fn cachePath(a: std.mem.Allocator, io: std.Io, home: ?[]const u8, app: []const u8) !?[]const u8 {
-    const dir = try cacheDirectory(a, home) orelse return null;
+pub fn cachePath(a: std.mem.Allocator, io: std.Io, home: ?[]const u8, app: []const u8) !?[]const u8 {
     const st = std.Io.Dir.cwd().statFile(io, app, .{}) catch return null;
-    const modified = std.math.cast(u64, st.mtime.toSeconds()) orelse return null;
+    const file = try cachePathAt(a, home, app, st.mtime);
+    return file;
+}
+
+/// The cache file for `app` as it was modified at `mtime`.
+fn cachePathAt(a: std.mem.Allocator, home: ?[]const u8, app: []const u8, mtime: std.Io.Timestamp) !?[]const u8 {
+    const dir = try cacheDirectory(a, home) orelse return null;
+    const modified = std.math.cast(u64, mtime.toSeconds()) orelse return null;
     const file = try a.print("{s}/{x:0>16}.png", .{ dir, cacheKey(app, modified) });
     return file;
 }
@@ -60,19 +73,50 @@ fn fnv1a(start: u64, bytes: []const u8) u64 {
     return hash;
 }
 
-/// The icon already cached for the current version of `app`, read into `a`.
-/// File system only: safe on the scan thread.
+/// The icon already cached for the current version of `app`: where its
+/// file is, without its bytes. File system only: safe on the scan thread.
 pub fn cached(a: std.mem.Allocator, io: std.Io, home: ?[]const u8, app: []const u8) !?Icon {
-    const path = try cachePath(a, io, home, app) orelse return null;
-    const png = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return null;
-    return .{ .path = path, .png = png };
+    const st = std.Io.Dir.cwd().statFile(io, app, .{}) catch return null;
+    const icon = try cachedAt(a, io, home, app, st.mtime);
+    return icon;
 }
 
-/// Renders the bundle icon into the cache and returns it. AppKit: main
-/// thread only. A cache hit skips the AppKit work.
+/// `cached` for a caller that has the bundle's modification time already.
+pub fn cachedAt(
+    a: std.mem.Allocator,
+    io: std.Io,
+    home: ?[]const u8,
+    app: []const u8,
+    mtime: std.Io.Timestamp,
+) !?Icon {
+    const path = try cachePathAt(a, home, app, mtime) orelse return null;
+    std.Io.Dir.cwd().access(io, path, .{}) catch return null;
+    return .{ .path = path };
+}
+
+/// The bytes of a cache file, in `gpa`.
+pub fn read(gpa: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_png_bytes));
+}
+
+/// Reads the bytes of the first `items`' icons into `a`: the rows a show
+/// lists first have their icons without reading a file. An icon whose
+/// file is gone is dropped, so it gets rendered again. File system only.
+pub fn preload(a: std.mem.Allocator, io: std.Io, items: []Item) void {
+    for (items) |*it| {
+        const icon = it.icon orelse continue;
+        if (icon.png != null) continue;
+        it.icon = if (read(a, io, icon.path)) |png| .{ .path = icon.path, .png = png } else |_| null;
+    }
+}
+
+/// Renders the bundle icon into the cache and returns it with its bytes.
+/// AppKit: main thread only. A cache file that can be read skips the
+/// AppKit work; one that cannot is written again.
 pub fn render(a: std.mem.Allocator, io: std.Io, home: ?[]const u8, app: []const u8) !Icon {
-    if (try cached(a, io, home, app)) |hit| return hit;
     const path = try cachePath(a, io, home, app) orelse return error.NoCacheDirectory;
+    const hit: ?[]u8 = read(a, io, path) catch null;
+    if (hit) |png| return .{ .path = path, .png = png };
     const png = try renderPng(a, io, app);
     try writeAtomically(io, path, png);
     return .{ .path = path, .png = png };
@@ -144,14 +188,19 @@ fn writeAtomically(io: std.Io, path: []const u8, png: []const u8) !void {
     try std.Io.Dir.renameAbsolute(tmp, path, io);
 }
 
-/// Removes cache files older than `max_age_s`: the key holds the bundle's
-/// modification time, so every app update leaves the previous icon behind.
-pub fn pruneCache(a: std.mem.Allocator, io: std.Io, home: ?[]const u8, max_age_s: i64) !usize {
+/// The file names of icons in use, which `pruneCache` leaves alone.
+pub const InUse = std.StringHashMapUnmanaged(void);
+
+/// Removes cache files older than `max_age_s` that no app of `in_use`
+/// shows: the key holds the bundle's modification time, so every app update
+/// leaves the previous icon behind. The icons of installed apps stay, however
+/// old: their rows read them when they come on screen.
+pub fn pruneCache(a: std.mem.Allocator, io: std.Io, home: ?[]const u8, max_age_s: i64, in_use: *const InUse) !usize {
     const dir_path = try cacheDirectory(a, home) orelse return 0;
-    return prune(io, dir_path, max_age_s);
+    return prune(io, dir_path, max_age_s, in_use);
 }
 
-fn prune(io: std.Io, dir_path: []const u8, max_age_s: i64) !usize {
+fn prune(io: std.Io, dir_path: []const u8, max_age_s: i64, in_use: *const InUse) !usize {
     var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch |e| switch (e) {
         error.FileNotFound => return 0,
         else => return e,
@@ -163,6 +212,7 @@ fn prune(io: std.Io, dir_path: []const u8, max_age_s: i64) !usize {
     while (try it.next(io)) |entry| {
         // Only what this module writes: icons and interrupted writes.
         if (!std.mem.endsWith(u8, entry.name, ".png") and !std.mem.endsWith(u8, entry.name, ".tmp")) continue;
+        if (in_use.contains(entry.name)) continue;
         const st = dir.statFile(io, entry.name, .{}) catch continue;
         if (now - st.mtime.toSeconds() < max_age_s) continue;
         dir.deleteFile(io, entry.name) catch continue;
@@ -186,6 +236,40 @@ test "an unknown bundle has no cached icon" {
     try testing.expect(try cached(arena.allocator(), testing.io, "/tmp", "/Applications/GibtEsNicht.app") == null);
 }
 
+test "a cached icon is found by its file and read only when asked" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const home = try a.print("/tmp/zugriff-iconhome-{d}", .{std.c.getpid()});
+    defer std.Io.Dir.cwd().deleteTree(io, home) catch {};
+    const app = try a.print("{s}/Test.app", .{home});
+    try std.Io.Dir.cwd().createDirPath(io, app);
+    try testing.expect(try cached(a, io, home, app) == null);
+
+    const file = (try cachePath(a, io, home, app)).?;
+    try writeAtomically(io, file, "png bytes");
+    const icon = (try cached(a, io, home, app)).?;
+    try testing.expectEqualStrings(file, icon.path);
+    try testing.expect(icon.png == null);
+
+    // The first rows get their bytes; a row whose file is gone loses its icon.
+    var items = [_]Item{
+        .{ .title = "Test", .icon = icon, .action = .{ .launch_application = app } },
+        .{ .title = "Gone", .icon = .{ .path = "/tmp/zugriff-no-such-icon.png" }, .action = .open_help },
+        .{ .title = "None", .action = .open_help },
+    };
+    preload(a, io, &items);
+    try testing.expectEqualStrings("png bytes", items[0].icon.?.png.?);
+    try testing.expect(items[1].icon == null and items[2].icon == null);
+
+    // The bundle as it was modified at another time has no icon yet.
+    const st = try std.Io.Dir.cwd().statFile(io, app, .{});
+    try testing.expect(try cachedAt(a, io, home, app, st.mtime) != null);
+    const later: std.Io.Timestamp = .{ .nanoseconds = st.mtime.nanoseconds + std.time.ns_per_s };
+    try testing.expect(try cachedAt(a, io, home, app, later) == null);
+}
+
 test "prune removes stale icon files only" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -194,9 +278,14 @@ test "prune removes stale icon files only" {
     const io = testing.io;
     try std.Io.Dir.cwd().createDirPath(io, dir);
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
-    for ([_][]const u8{ "old.png", "old.png.4711.tmp", "notes.txt" }) |name| {
+    for ([_][]const u8{ "old.png", "old.png.4711.tmp", "notes.txt", "shown.png" }) |name| {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try a.print("{s}/{s}", .{ dir, name }), .data = "x" });
     }
-    try testing.expectEqual(@as(usize, 2), try prune(io, dir, 0));
+    // An installed app's icon stays, however old it is.
+    var in_use: InUse = .empty;
+    try in_use.put(a, "shown.png", {});
+    try testing.expectEqual(@as(usize, 2), try prune(io, dir, 0, &in_use));
     try std.Io.Dir.cwd().access(io, try a.print("{s}/notes.txt", .{dir}), .{});
+    try std.Io.Dir.cwd().access(io, try a.print("{s}/shown.png", .{dir}), .{});
+    try testing.expectEqual(@as(usize, 1), try prune(io, dir, 0, &.empty));
 }
