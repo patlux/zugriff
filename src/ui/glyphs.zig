@@ -63,13 +63,54 @@ const Picture = struct {
     used: u64,
 };
 
+/// What every emoji is drawn with, made with the first one: the emoji font
+/// as the attributes of a string, and the pictures' colour space.
+const Pen = struct {
+    /// `kCTFontAttributeName` → Apple Color Emoji.
+    attributes: CfRef,
+    space: CfRef,
+
+    fn init() !Pen {
+        const name = CFStringCreateWithBytes(
+            null,
+            "Apple Color Emoji",
+            17,
+            utf8_encoding,
+            false,
+        ) orelse return error.NoFont;
+        defer CFRelease(name);
+        const font = CTFontCreateWithName(name, pixels * 0.8, null) orelse return error.NoFont;
+        // The attributes keep the font.
+        defer CFRelease(font);
+        const keys = [_]?*const anyopaque{font_attribute_name.*};
+        const values = [_]?*const anyopaque{font};
+        const attributes = CFDictionaryCreate(
+            null,
+            &keys,
+            &values,
+            1,
+            dictionary_key_callbacks,
+            dictionary_value_callbacks,
+        ) orelse return error.NoAttributes;
+        errdefer CFRelease(attributes);
+        const space = CGColorSpaceCreateWithName(srgb_name.*) orelse return error.NoColorSpace;
+        return .{ .attributes = attributes, .space = space };
+    }
+
+    fn deinit(p: *Pen) void {
+        CFRelease(p.attributes);
+        CGColorSpaceRelease(p.space);
+        p.* = undefined;
+    }
+};
+
 pub const Glyphs = struct {
     gpa: std.mem.Allocator,
     /// The pictures by glyph.
     map: std.array_hash_map.String(Picture) = .empty,
     /// Counts `get` calls: the newest picture has the highest `used`.
     clock: u64 = 0,
-    font: ?CfRef = null,
+    pen: ?Pen = null,
 
     pub fn init(gpa: std.mem.Allocator) Glyphs {
         return .{ .gpa = gpa };
@@ -81,7 +122,7 @@ pub const Glyphs = struct {
             g.gpa.free(v.px);
         }
         g.map.deinit(g.gpa);
-        if (g.font) |f| CFRelease(f);
+        if (g.pen) |*p| p.deinit();
         g.* = undefined;
     }
 
@@ -131,18 +172,8 @@ pub const Glyphs = struct {
     }
 
     fn render(g: *Glyphs, glyph: []const u8) ![]u8 {
-        const font = g.font orelse blk: {
-            const name = CFStringCreateWithBytes(
-                null,
-                "Apple Color Emoji",
-                17,
-                utf8_encoding,
-                false,
-            ) orelse return error.NoFont;
-            defer CFRelease(name);
-            g.font = CTFontCreateWithName(name, pixels * 0.8, null) orelse return error.NoFont;
-            break :blk g.font.?;
-        };
+        if (g.pen == null) g.pen = try .init();
+        const pen = g.pen.?;
         const s = CFStringCreateWithBytes(
             null,
             glyph.ptr,
@@ -151,18 +182,7 @@ pub const Glyphs = struct {
             false,
         ) orelse return error.NoString;
         defer CFRelease(s);
-        const keys = [_]?*const anyopaque{font_attribute_name.*};
-        const values = [_]?*const anyopaque{font};
-        const attrs = CFDictionaryCreate(
-            null,
-            &keys,
-            &values,
-            1,
-            dictionary_key_callbacks,
-            dictionary_value_callbacks,
-        ) orelse return error.NoAttributes;
-        defer CFRelease(attrs);
-        const attributed = CFAttributedStringCreate(null, s, attrs) orelse return error.NoString;
+        const attributed = CFAttributedStringCreate(null, s, pen.attributes) orelse return error.NoString;
         defer CFRelease(attributed);
         const line = CTLineCreateWithAttributedString(attributed) orelse return error.NoLine;
         defer CFRelease(line);
@@ -173,10 +193,15 @@ pub const Glyphs = struct {
         const px = try g.gpa.alloc(u8, pixels * pixels * 4);
         errdefer g.gpa.free(px);
         @memset(px, 0);
-        const space = CGColorSpaceCreateWithName(srgb_name.*) orelse return error.NoColorSpace;
-        defer CGColorSpaceRelease(space);
-        const ctx = CGBitmapContextCreate(px.ptr, pixels, pixels, 8, pixels * 4, space, bgra_premultiplied) orelse
-            return error.NoContext;
+        const ctx = CGBitmapContextCreate(
+            px.ptr,
+            pixels,
+            pixels,
+            8,
+            pixels * 4,
+            pen.space,
+            bgra_premultiplied,
+        ) orelse return error.NoContext;
         defer CGContextRelease(ctx);
         const side: f64 = pixels;
         CGContextSetTextPosition(ctx, (side - width) / 2, (side - (ascent + descent)) / 2 + descent);

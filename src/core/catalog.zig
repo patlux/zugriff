@@ -9,7 +9,8 @@ const item_mod = @import("item.zig");
 const Item = item_mod.Item;
 const Icon = item_mod.Icon;
 const Query = @import("query.zig").Query;
-const Matcher = @import("matcher.zig").Matcher;
+const matcher = @import("matcher.zig");
+const Matcher = matcher.Matcher;
 
 /// A matching row and its relevance score.
 pub const SearchHit = struct {
@@ -22,6 +23,8 @@ pub const Catalog = struct {
     arena: std.heap.ArenaAllocator,
     items: []Item = &.{},
     folded: []const []const u8 = &.{},
+    /// Which characters each row's title and keywords hold, for the search.
+    masks: []const matcher.Masks = &.{},
 
     pub fn empty(gpa: std.mem.Allocator) Catalog {
         return .{ .arena = .init(gpa) };
@@ -34,12 +37,15 @@ pub const Catalog = struct {
         const a = c.arena.allocator();
         const own = try a.alloc(Item, items.len);
         const folded = try a.alloc([]const u8, items.len);
-        for (items, own, folded) |src, *dst, *f| {
+        const masks = try a.alloc(matcher.Masks, items.len);
+        for (items, own, folded, masks) |src, *dst, *f, *m| {
             dst.* = try src.dupe(a);
             f.* = try text.lowerAlloc(a, src.title);
+            m.* = .of(src);
         }
         c.items = own;
         c.folded = folded;
+        c.masks = masks;
         return c;
     }
 
@@ -82,8 +88,11 @@ pub const Catalog = struct {
         }
         var m: Matcher = .init(gpa);
         defer m.deinit();
-        for (c.items, 0..) |it, i| {
-            if (try m.score(it, query)) |s| try hits.append(gpa, .{ .index = i, .score = s });
+        try m.begin(query);
+        // Room for every row at once: the pass over the rows allocates nothing.
+        try hits.ensureTotalCapacity(gpa, c.items.len);
+        for (c.items, c.masks, 0..) |it, masks, i| {
+            if (try m.scoreNext(it, masks)) |s| hits.appendAssumeCapacity(.{ .index = i, .score = s });
         }
         // The index breaks every tie, so the order is total and the unstable
         // sort gives the same result as a stable one, with less code.
