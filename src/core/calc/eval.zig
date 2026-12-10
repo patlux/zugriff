@@ -181,8 +181,15 @@ pub const Rat = struct {
         try num.pow(&x.num, e32);
         var den = try Big.init(a);
         try den.pow(&x.den, e32);
-        if (n < 0) return normalized(a, den, num);
-        return normalized(a, num, den);
+        // A fraction in lowest terms stays so at any power: no common
+        // divisor to look for (that took longer than the power itself).
+        if (n > 0) return .{ .num = num, .den = den };
+        // Turned over; the denominator stays positive.
+        if (!num.isPositive()) {
+            num.negate();
+            den.negate();
+        }
+        return .{ .num = den, .den = num };
     }
 
     /// The exact square root, when numerator and denominator are squares.
@@ -228,29 +235,21 @@ pub const Rat = struct {
 
     /// The value as a decimal: every digit when the denominator has no
     /// prime factors but 2 and 5, else `sig` significant digits.
+    ///
+    /// Neither the denominator's twos and fives nor a small value's leading
+    /// zeros are counted one step at a time: each step would make a number
+    /// as large as the denominator, thousands of times for 0.1^9000 or
+    /// (1/3)^100000 (hundreds of megabytes, and half a second).
     pub fn toDecimal(x: Rat, a: Allocator, sig: usize) !Digits {
         const negative = x.isNegative();
         var mag = try x.num.cloneWithDifferentAllocator(a);
         mag.abs();
-        // Count the twos and fives of the denominator.
-        var rest = try x.den.cloneWithDifferentAllocator(a);
-        var twos: usize = 0;
-        var fives: usize = 0;
-        const five = try Big.initSet(a, 5);
-        while (!rest.eqlZero() and rest.isEven()) {
-            var half = try Big.init(a);
-            try half.shiftRight(&rest, 1);
-            rest = half;
-            twos += 1;
-        }
-        while (true) {
-            var q = try Big.init(a);
-            var r = try Big.init(a);
-            try q.divTrunc(&r, &rest, &five);
-            if (!r.eqlZero()) break;
-            rest = q;
-            fives += 1;
-        }
+        // The twos and fives of the denominator, and what is left of it.
+        const den_bits = x.den.bitCountAbs();
+        const twos: usize = x.den.toConst().ctz(den_bits);
+        var rest = try Big.init(a);
+        try rest.shiftRight(&x.den, twos);
+        const fives = try removeFives(a, &rest);
         if (rest.toConst().orderAgainstScalar(1) == .eq) {
             const places = @max(twos, fives);
             var scaled = try Big.init(a);
@@ -261,7 +260,13 @@ pub const Rat = struct {
             return .{ .value = try withPoint(a, negative, try bigString(a, q), places), .exact = true };
         }
         // Enough digits for `sig` significant ones and one to round with.
+        // The value is above 2^(bits of the numerator − bits of the
+        // denominator − 1): that many of its leading zeros are certain,
+        // and the loop finds the rest (with 30102/100000 below log10 2,
+        // the estimate never passes the first digit).
         var places: usize = sig + 1;
+        const num_bits = mag.bitCountAbs();
+        if (den_bits > num_bits + 1) places += ((den_bits - num_bits - 1) * 30102 / 100000) -| 1;
         while (true) {
             var scaled = try Big.init(a);
             try scaled.mul(&mag, &try pow10(a, places));
@@ -278,6 +283,37 @@ pub const Rat = struct {
         }
     }
 };
+
+/// Divides `x` by five as often as it goes, and returns how often. A long
+/// run of fives goes in few divisions: by 5, 5², 5⁴, 5⁸ … while they go,
+/// then by the smaller ones again.
+fn removeFives(a: Allocator, x: *Big) !usize {
+    var powers: std.ArrayList(Big) = .empty;
+    var count: usize = 0;
+    var q = try Big.init(a);
+    var r = try Big.init(a);
+    var power = try Big.initSet(a, 5);
+    while (power.bitCountAbs() <= x.bitCountAbs()) {
+        try q.divTrunc(&r, x, &power);
+        if (!r.eqlZero()) break;
+        x.swap(&q);
+        count += @as(usize, 1) << @intCast(powers.items.len);
+        try powers.append(a, power);
+        var square = try Big.init(a);
+        try square.sqr(&power);
+        power = square;
+    }
+    // Fewer fives are left than the power that did not go holds.
+    var i = powers.items.len;
+    while (i > 0) {
+        i -= 1;
+        try q.divTrunc(&r, x, &powers.items[i]);
+        if (!r.eqlZero()) continue;
+        x.swap(&q);
+        count += @as(usize, 1) << @intCast(i);
+    }
+    return count;
+}
 
 /// The decimal digits of `x`.
 pub fn bigString(a: Allocator, x: Big) error{OutOfMemory}![]u8 {
@@ -770,6 +806,145 @@ test "powers grow exactly until they are too large" {
     try testing.expectError(error.TooSlow, two.powInt(a, 1 << 20));
     const half = try two.powInt(a, -1);
     try testing.expectEqualStrings("0.5", try (try half.toDecimal(a, 15)).value.plain(a));
+}
+
+test "a power is in lowest terms with a positive denominator" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { i64, i64, i64, []const u8, []const u8 }{
+        .{ 2, 3, 3, "8", "27" },
+        .{ 2, 3, -3, "27", "8" },
+        .{ -2, 3, 3, "-8", "27" },
+        .{ -2, 3, -3, "-27", "8" },
+        .{ -2, 3, -2, "9", "4" },
+        .{ 6, 4, 2, "9", "4" },
+        .{ -5, 1, -1, "-1", "5" },
+    };
+    for (cases) |c| {
+        const base = try (try Rat.fromInt(a, c[0])).div(a, try Rat.fromInt(a, c[1]));
+        const p = try base.powInt(a, c[2]);
+        try testing.expectEqualStrings(c[3], try p.num.toString(a, 10, .lower));
+        try testing.expectEqualStrings(c[4], try p.den.toString(a, 10, .lower));
+        // As multiplying it out gives, which looks for a common divisor.
+        var product = try Rat.fromInt(a, 1);
+        for (0..@abs(c[2])) |_| product = try product.mul(a, base);
+        if (c[2] < 0) product = try (try Rat.fromInt(a, 1)).div(a, product);
+        try testing.expect(p.num.eql(product.num) and p.den.eql(product.den));
+    }
+}
+
+/// `Rat.toDecimal` as it was first written, one two, one five and one run
+/// of zeros at a time: the reference for the faster one.
+fn toDecimalReference(x: Rat, a: Allocator, sig: usize) !Rat.Digits {
+    const negative = x.isNegative();
+    var mag = try x.num.cloneWithDifferentAllocator(a);
+    mag.abs();
+    var rest = try x.den.cloneWithDifferentAllocator(a);
+    var twos: usize = 0;
+    var fives: usize = 0;
+    const five = try Big.initSet(a, 5);
+    while (!rest.eqlZero() and rest.isEven()) {
+        var half = try Big.init(a);
+        try half.shiftRight(&rest, 1);
+        rest = half;
+        twos += 1;
+    }
+    while (true) {
+        var q = try Big.init(a);
+        var r = try Big.init(a);
+        try q.divTrunc(&r, &rest, &five);
+        if (!r.eqlZero()) break;
+        rest = q;
+        fives += 1;
+    }
+    if (rest.toConst().orderAgainstScalar(1) == .eq) {
+        const places = @max(twos, fives);
+        var scaled = try Big.init(a);
+        try scaled.mul(&mag, &try pow10(a, places));
+        var q = try Big.init(a);
+        var r = try Big.init(a);
+        try q.divTrunc(&r, &scaled, &x.den);
+        return .{ .value = try withPoint(a, negative, try bigString(a, q), places), .exact = true };
+    }
+    var places: usize = sig + 1;
+    while (true) {
+        var scaled = try Big.init(a);
+        try scaled.mul(&mag, &try pow10(a, places));
+        var q = try Big.init(a);
+        var r = try Big.init(a);
+        try q.divTrunc(&r, &scaled, &x.den);
+        const digits = try bigString(a, q);
+        const have = if (q.eqlZero()) 0 else digits.len;
+        if (have >= sig + 1) {
+            const d = try withPoint(a, negative, digits, places);
+            return .{ .value = (try d.roundSignificant(a, sig)).value, .exact = false };
+        }
+        places += sig + 1 - have;
+    }
+}
+
+test "the decimal digits are the ones counted step by step" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Numerators and denominators with and without twos and fives, and
+    // powers that make the value tiny, huge, or a long exact decimal.
+    const nums = [_]i64{ 1, -1, 2, 3, 7, 10, 999, 1024, 3125, 123456789, -40000000001 };
+    const dens = [_]i64{ 1, 2, 3, 5, 7, 8, 10, 25, 48, 125, 600, 1000, 1024, 3125, 99991, 1000000007 };
+    const powers = [_]i64{ 1, 2, 3, 7, 16, 31, 64, 100, 333 };
+    var checked: usize = 0;
+    for (nums) |n| for (dens) |d| for (powers) |p| {
+        defer _ = arena.reset(.retain_capacity);
+        const base = try (try Rat.fromInt(a, n)).div(a, try Rat.fromInt(a, d));
+        const x = try base.powInt(a, p);
+        for ([_]usize{ 1, 12, 15 }) |sig| {
+            const want = try toDecimalReference(x, a, sig);
+            const got = try x.toDecimal(a, sig);
+            try testing.expectEqual(want.exact, got.exact);
+            try testing.expectEqualStrings(try want.value.plain(a), try got.value.plain(a));
+            checked += 1;
+        }
+    };
+    try testing.expectEqual(nums.len * dens.len * powers.len * 3, checked);
+}
+
+test "fives are divided out in runs" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const five = try Big.initSet(a, 5);
+    for ([_]u32{ 0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 64, 100, 255, 256, 1000 }) |k| {
+        for ([_]u64{ 1, 2, 3, 4, 6, 7, 624, 626, 1 << 40 }) |cofactor| {
+            var power = try Big.init(a);
+            try power.pow(&five, k);
+            const m = try Big.initSet(a, cofactor);
+            var x = try Big.init(a);
+            try x.mul(&power, &m);
+            try testing.expectEqual(@as(usize, k), try removeFives(a, &x));
+            try testing.expect(x.eql(m));
+        }
+    }
+}
+
+test "a small or a long decimal takes little memory" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // (1/3)^100000: 47 713 zeros before the first digit.
+    const third = try (try Rat.fromInt(a, 1)).div(a, try Rat.fromInt(a, 3));
+    const tiny = try (try third.powInt(a, 100_000)).toDecimal(a, 12);
+    try testing.expect(!tiny.exact);
+    const scientific = try tiny.value.scientific(a, 12);
+    try testing.expectEqualStrings("7.49079710127", try scientific.mantissa.plain(a));
+    try testing.expectEqual(@as(i32, -47713), scientific.exponent);
+    // 0.1^9000: every one of its 9 000 digits.
+    const tenth = try Rat.fromDecimal(a, (try Decimal.parse(a, "0.1")).?);
+    const long = try (try tenth.powInt(a, 9000)).toDecimal(a, 12);
+    try testing.expect(long.exact);
+    try testing.expectEqual(@as(usize, 9000), long.value.decimals());
+    // Step by step these took 224 MB and 43 MB.
+    try testing.expect(arena.queryCapacity() < 4 * 1024 * 1024);
 }
 
 test "floats convert to their exact binary value" {

@@ -27,6 +27,10 @@ pub const restore_window_ms: i64 = 90 * std.time.ms_per_s;
 const history_limit = 20;
 /// Other readings shown below the card; more would push the app hits out.
 const alternative_limit = 3;
+/// What the arena of the calculation on screen keeps for the next one. A
+/// large calculation's memory goes back when the view is cleared: kept, it
+/// would stay with the agent for as long as it runs.
+const arena_kept_bytes = 64 * 1024;
 
 const card_height: f32 = 140;
 const format_row_height: f32 = 32;
@@ -101,7 +105,7 @@ pub const Calculator = struct {
         k.query.clearRetainingCapacity();
         k.showing_history = false;
         k.restored_ms = null;
-        _ = k.arena.reset(.retain_capacity);
+        _ = k.arena.reset(.{ .retain_with_limit = arena_kept_bytes });
     }
 
     fn alternatives(k: *const Calculator) []const calc.Alternative {

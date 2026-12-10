@@ -714,6 +714,20 @@ test "reopening shortly shows the last calculation" {
     try testing.expectEqualStrings("", h.query());
 }
 
+test "a large calculation's memory goes back with the next query" {
+    var h: Harness = undefined;
+    try h.init(&.{});
+    defer h.deinit();
+    // 30 103 digits: a third of a megabyte to work them out.
+    h.typeText("2^100000");
+    try testing.expect(h.t.containsText("10³⁰¹⁰²"));
+    try testing.expect(h.palette.calc.arena.queryCapacity() > 256 * 1024);
+    h.clear();
+    h.typeText("1+1");
+    try testing.expect(h.t.containsText("2"));
+    try testing.expect(h.palette.calc.arena.queryCapacity() <= 96 * 1024);
+}
+
 test "the history copies and edits earlier tasks" {
     var h: Harness = undefined;
     try h.init(&.{});
