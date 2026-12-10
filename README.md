@@ -2,12 +2,12 @@
 
 A fast, native command palette for macOS. *Zugriff* is German for *access*.
 
-Press the hot key, and the palette is on screen in about 12 ms, centred on the
+Press the hot key, and the palette is on screen in about 10 ms, centred on the
 display under the pointer. Type a few letters and press Return to open an app,
 calculate a task or insert an emoji. The app you were working in keeps its
 focus, and nothing leaves your Mac.
 
-Zugriff is a single 3.6 MB binary written in Zig 0.17 on
+Zugriff is a single 2.7 MB binary written in Zig 0.17 on
 [nanoui](https://github.com/justrach/nanoui). It runs as a background agent
 without a Dock icon and speaks English and German.
 
@@ -29,10 +29,10 @@ translucent, with the desktop blurred behind it.</sub>
 
 | | |
 | --- | --- |
-| Opening after the hot key | 11–12 ms (default), about 104 ms with `--unload-mode process` |
-| Memory | 25 MB idle, 48–52 MB while open; 9–10 MB idle with `--unload-mode process` |
+| Opening after the hot key | 8–10 ms (default), about 90 ms with `--unload-mode process` |
+| Memory | 25 MB idle, 48 MB while open; 9–11 MB idle with `--unload-mode process` |
 | Start | ready for the hot key about 130 ms after launch |
-| Binary | 3.6 MB, nothing to install besides it |
+| Binary | 2.7 MB, nothing to install besides it |
 | Languages | English and German, following macOS |
 | Network | none: no account, no telemetry |
 
@@ -182,9 +182,9 @@ agent with `ProcessType` set to `Interactive` (see [Start at login](#start-at-lo
 
 ## Performance
 
-Measured with Zugriff 0.2.2 (ReleaseSafe) on a MacBook Pro with M2 Max,
-macOS 27.2.1 and the built-in display at 120 Hz, in November 2026. Every value
-is the median of 10 to 12 runs.
+Measured in December 2026 with the changes after Zugriff 0.3.0 (ReleaseSafe) on
+a MacBook Pro with M2 Max, macOS 27.2.1 and the built-in display at 120 Hz,
+with 165 apps installed. Every value is the median of 10 to 16 runs.
 
 **Opening:** the time from the show command (the hot key or `zugriff show`)
 until the first frame with the text cursor reaches the window server. The
@@ -192,18 +192,24 @@ display shows it at its next refresh, at most one frame (8 ms) later.
 
 | Mode | First opening | Later openings |
 | --- | --- | --- |
-| Default (stays loaded) | 12 ms | 11 ms |
-| `--unload-mode window` | 12 ms | 23 ms after an unload |
-| `--unload-mode process` | 104 ms (the palette process starts) | 104 ms after the idle time |
+| Default (stays loaded) | 10 ms | 8 ms |
+| `--unload-mode window` | 9 ms | 17 ms after an unload |
+| `--unload-mode process` | 89 ms (the palette process starts) | 91 ms after the idle time |
+
+The emoji picker takes 22 ms the first time, when it renders its pictures, and
+8 ms after that.
 
 **Memory:** `phys_footprint` as reported by `footprint`, the value that
 Activity Monitor shows as *Memory*.
 
 | Mode | Idle, not opened yet | Open | Idle after use |
 | --- | --- | --- | --- |
-| Default | 25 MB | 48–52 MB | 43 MB |
-| `--unload-mode window` | as default | 47–52 MB | 30 MB after an unload |
-| `--unload-mode process` | 9 MB (daemon) | 10 MB daemon + 52 MB palette | 10 MB (daemon) |
+| Default | 25 MB | 48 MB | 43 MB |
+| `--unload-mode window` | as default | 48 MB | 26–31 MB after an unload |
+| `--unload-mode process` | 9 MB (daemon) | 11 MB daemon + 48 MB palette | 11 MB (daemon) |
+
+With the emoji picker open it is 54 MB; the first picker of a process takes
+67 MB until it closes.
 
 Most of the memory of an open palette is the window's Metal surfaces, the
 glyph atlas and AppKit itself. The `process` mode frees all of it and pays for
@@ -231,7 +237,7 @@ for the hot key 125–140 ms after launch.
 The first start of a newly built or copied binary takes about 0.7 s longer
 once: Metal compiles the shaders and caches them for later starts.
 
-**Size:** 3.6 MB for the ReleaseSafe binary (arm64), including the emoji table
+**Size:** 2.7 MB for the ReleaseSafe binary (arm64), including the emoji table
 with German and English names and every text in both languages.
 
 ## Install
@@ -412,7 +418,7 @@ Rust version:
   visible emoji once into a colour picture (`src/ui/glyphs.zig`).
 - Emoji with the mouse: right-click and long press open the skin tones.
 - Languages: English and German; the Rust version speaks German only.
-- Size: 3.6 MB instead of about 12 MB.
+- Size: 2.7 MB instead of about 12 MB.
 - Apple Intelligence: `src/mac/intelligence.zig` replaces six private AppKit
   methods with empty ones before the start, and only when their signature is
   the expected one.
