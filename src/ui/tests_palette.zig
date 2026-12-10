@@ -714,6 +714,25 @@ test "reopening shortly shows the last calculation" {
     try testing.expectEqualStrings("", h.query());
 }
 
+test "the glyph atlas starts small and still holds the palette's text" {
+    const apps: Apps = .init(&.{ "Safari", "System Settings", "Xcode" });
+    defer apps.deinit();
+    var h: Harness = undefined;
+    try h.init(apps.items);
+    defer h.deinit();
+    h.t.frame();
+    try testing.expectEqual(@as(u32, 1024), h.t.text.atlas.size);
+    try testing.expect(h.t.containsText("Safari"));
+    // The emoji grid and the help add their text; nothing makes it grow.
+    h.typeText(":");
+    h.t.frame();
+    h.clear();
+    h.typeText("?");
+    h.t.frame();
+    try testing.expectEqual(@as(u32, 1024), h.t.text.atlas.size);
+    try testing.expect(h.t.text.atlas.sprites.count() > 0);
+}
+
 test "a large calculation's memory goes back with the next query" {
     var h: Harness = undefined;
     try h.init(&.{});

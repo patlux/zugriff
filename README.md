@@ -30,7 +30,7 @@ translucent, with the desktop blurred behind it.</sub>
 | | |
 | --- | --- |
 | Opening after the hot key | 8–10 ms (default), about 90 ms with `--unload-mode process` |
-| Memory | 25 MB idle, 48 MB while open; 9–11 MB idle with `--unload-mode process` |
+| Memory | 25 MB idle, 45 MB while open; 9–11 MB idle with `--unload-mode process` |
 | Start | ready for the hot key about 130 ms after launch |
 | Binary | 2.7 MB, nothing to install besides it |
 | Languages | English and German, following macOS |
@@ -204,12 +204,12 @@ Activity Monitor shows as *Memory*.
 
 | Mode | Idle, not opened yet | Open | Idle after use |
 | --- | --- | --- | --- |
-| Default | 25 MB | 48 MB | 43 MB |
-| `--unload-mode window` | as default | 48 MB | 26–31 MB after an unload |
-| `--unload-mode process` | 9 MB (daemon) | 11 MB daemon + 48 MB palette | 11 MB (daemon) |
+| Default | 25 MB | 45 MB | 40 MB |
+| `--unload-mode window` | as default | 45 MB | 26–31 MB after an unload |
+| `--unload-mode process` | 9 MB (daemon) | 11 MB daemon + 45 MB palette | 11 MB (daemon) |
 
-With the emoji picker open it is 54 MB; the first picker of a process takes
-67 MB until it closes.
+With the emoji picker open it is 51 MB; the first picker of a process takes
+64 MB until it closes.
 
 Most of the memory of an open palette is the window's Metal surfaces, the
 glyph atlas and AppKit itself. The `process` mode frees all of it and pays for

@@ -9,6 +9,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
+const objc = nanoui.objc;
 const core = @import("../core.zig");
 const theme = @import("theme.zig");
 const calc_view = @import("calc_view.zig");
@@ -28,6 +29,33 @@ fn limitPictures(c: *ui.Context) void {
     if (im.generation != 0) return;
     im.side = 512;
     im.limits.decoded_bytes = 4 * 1024 * 1024;
+}
+
+/// The glyph atlas's side. nanoui starts it at 2048² (an R8 texture of
+/// 4 MB) so that no app ever grows it at its start; the palette's text fills
+/// a sixth of 1024² (the app list) or less (the emoji grid). nanoui doubles
+/// it when a frame needs more.
+const glyph_atlas_side: u32 = 1024;
+
+/// Makes the glyph atlas `glyph_atlas_side` large while it holds no glyph:
+/// at a window's first frame, also in a window made again after an unload.
+/// The glyphs' coordinates are fractions of the side at the time they are
+/// drawn into it, so the atlas must be empty.
+fn limitGlyphAtlas(c: *ui.Context) void {
+    const a = &c.text.atlas;
+    if (a.size <= glyph_atlas_side or a.sprites.count() > 0 or a.symbols.count() > 0) return;
+    const side: objc.NSUInteger = glyph_atlas_side;
+    const desc = objc.msg(
+        objc.Object,
+        objc.class("MTLTextureDescriptor"),
+        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+        .{ @as(objc.NSUInteger, 10), side, side, objc.NO }, // R8Unorm, as nanoui's
+    );
+    const texture = objc.msg(?objc.Object, a.device, "newTextureWithDescriptor:", .{desc}) orelse return;
+    objc.release(a.texture);
+    a.texture = texture;
+    a.size = glyph_atlas_side;
+    a.reset();
 }
 
 /// Emoji pictures cached while the palette is open (16 KB each): at most
@@ -755,6 +783,7 @@ pub const Palette = struct {
         if (p.glyphs.count() > glyphs_max) p.glyphs.trim(glyphs_kept);
         if (p.icon_files.count() > icon_files_max) p.icon_files.trim(icon_files_kept);
         limitPictures(c);
+        limitGlyphAtlas(c);
         try p.keys(c);
         const root = ui.div(c).column().sizeFull().bg(theme.background);
         defer root.end();
