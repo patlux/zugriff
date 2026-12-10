@@ -4,7 +4,7 @@
 //! nanoui makes the panel (`title_bar = .popover`: a borderless,
 //! non-activating NSPanel that takes keys and hides when it loses them).
 //! The rest of the configuration happens once, from the start path; a show
-//! only centres the panel and orders it front.
+//! only centres the panel, orders it front and draws one frame.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const objc = nanoui.objc;
@@ -108,34 +108,48 @@ fn roundContent(win: objc.Object) void {
     objc.msg(void, win, "invalidateShadow", .{});
 }
 
-/// Centres the panel on the screen with the pointer, draws the palette's
-/// current state into it and makes it the key window without activating
-/// the app. The caller still redraws afterwards: the frames that follow
-/// (the emoji pictures load over several) need that request.
+/// Centres the panel on the screen with the pointer, makes it the key
+/// window without activating the app, and draws the palette's current state
+/// into it: one frame, on screen together with the panel.
+///
+/// AppKit orders a window in with the Core Animation transaction it is in:
+/// until that is committed, nothing of the panel is on screen. (Checked on
+/// macOS 27.2: with the main thread held for 14 s after
+/// `makeKeyAndOrderFront:`, a screenshot shows no panel, for a panel shown
+/// before and for a new one.) So the frame is drawn after the call, when
+/// the panel has the keys and the field its caret, and committed with it.
+/// The frame a hidden panel showed last (the emoji grid after the emoji
+/// picker) is never seen, and no frame is drawn twice.
 pub fn show(w: *nanoui.Window) void {
     const pool = objc.Pool.push();
     defer pool.pop();
     centerOnPointerScreen(w.nswindow);
-    drawBeforeShow(w);
     w.show();
-    drawWithKeys(w);
+    drawShown(w);
 }
 
-/// A hidden panel still holds the frame it showed last (the emoji grid
-/// after the emoji picker), and nanoui draws the next one only at the
-/// display link's tick after the panel is on screen, so the old frame
-/// flashes up first. This draws the current state while the panel is
-/// still hidden, in the window's transaction, so it comes on screen
-/// together with the panel.
+/// Draws the frame the panel comes on screen with, in the show's
+/// transaction, and hands that transaction to the WindowServer at once. It
+/// would otherwise wait until the run loop next waits, which in a freshly
+/// started UI process is after its whole first turn, and nanoui itself
+/// draws only after AppKit reports the panel visible and at the display
+/// link's tick after that, about 30 ms later.
 ///
-/// nanoui 0.14.4 draws in the transaction only for a live-resize step
+/// nanoui 0.14.4 draws in a transaction only for a live-resize step
 /// (`Surface.resizeInTransaction`), which needs a visible surface and no
-/// display link (a layer with a link refuses `nextDrawable`). So the link
-/// is dropped for this one frame and the surface counts as visible while
-/// it draws; afterwards nanoui's occlusion check takes over again.
-fn drawBeforeShow(w: *nanoui.Window) void {
+/// display link (a layer with a link refuses `nextDrawable`). So the link is
+/// dropped for this one frame and the surface counts as visible while it
+/// draws. A frame without a link is paced by a timer: for the caret's next
+/// blink alone nanoui would build the frame again 8 ms later and present
+/// that too. The timer is held back for this frame; with the link back,
+/// what the frame asked for (the blink, the emoji pictures still to load,
+/// the row under the pointer) is paced as after any other frame.
+///
+/// The transaction goes out before the link comes back: making a link takes
+/// 20 ms in some first shows, and the panel does not wait for that.
+fn drawShown(w: *nanoui.Window) void {
     const s = w.surface orelse return;
-    if (w.isVisible() or s.in_frame or s.dead) return;
+    if (!w.isVisible() or s.in_frame or s.dead) return;
     // `release` shrank the drawables; `Surface.visible` sizes them again
     // only when it finds the window on screen.
     if (s.released) {
@@ -144,36 +158,25 @@ fn drawBeforeShow(w: *nanoui.Window) void {
     }
     const had_link = s.display_link != null;
     s.stopLink();
+    // On screen with this transaction; AppKit's occlusion report follows later.
     s.is_visible = true;
+    const ticking = s.tick_scheduled;
+    s.tick_scheduled = true;
+    const hot = s.ctx.hot;
     const drawn = s.resizeInTransaction();
-    s.is_visible = false;
+    s.tick_scheduled = ticking;
+    const presented = drawn and !s.full_pending;
+    if (presented) objc.msg(void, objc.class("CATransaction"), "flush", .{});
     if (had_link) s.startLink();
-    if (!drawn) std.log.warn("Palette vor dem Zeigen nicht gezeichnet; der Display-Link zeichnet sie", .{});
+    if (!presented) {
+        // No drawable, or one that could not be presented: the link draws.
+        if (!drawn) std.log.warn("Palette nicht gleich gezeichnet; der Display-Link zeichnet sie", .{});
+        return s.requestFrame();
+    }
+    s.updatePacing(CACurrentMediaTime(), s.ctx.hot != hot);
 }
 
-/// `drawBeforeShow`'s frame has no caret: the panel is not the key window
-/// yet. nanoui would draw the next frame only after AppKit reports the panel
-/// visible and at the display link's tick after that, about 30 ms later in a
-/// freshly started UI process. This draws it now, with the keys, in the same
-/// transaction, and hands that transaction to the WindowServer at once:
-/// it would otherwise wait until the run loop next waits, which in a freshly
-/// started UI process is after its whole first turn.
-fn drawWithKeys(w: *nanoui.Window) void {
-    const s = w.surface orelse return;
-    if (!w.isVisible() or s.in_frame or s.dead) return;
-    if (s.released) {
-        s.released = false;
-        s.renderer.resize(s.size, s.scale);
-    }
-    const had_link = s.display_link != null;
-    s.stopLink();
-    // On screen now; AppKit's occlusion report follows later.
-    s.is_visible = true;
-    const drawn = s.resizeInTransaction();
-    if (had_link) s.startLink();
-    if (!drawn) return std.log.warn("Palette mit Tastatur nicht gleich gezeichnet; der Display-Link zeichnet sie", .{});
-    objc.msg(void, objc.class("CATransaction"), "flush", .{});
-}
+extern "c" fn CACurrentMediaTime() f64;
 
 pub fn hide(w: *nanoui.Window) void {
     w.hide();

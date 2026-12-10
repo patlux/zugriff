@@ -444,10 +444,6 @@ pub const Agent = struct {
         }
         // The list on screen stays until the scan answers; typing never waits.
         a.requestScan();
-        // Also after `panel.show` drew: restarting the display link there
-        // drops nanoui's request for the frames that follow (the emoji
-        // pictures load over several frames), and this asks for them again.
-        w.redraw();
     }
 
     fn hide(a: *Agent, why: []const u8) void {
