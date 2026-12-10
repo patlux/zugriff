@@ -346,6 +346,13 @@ pub const Palette = struct {
 
     pub const showEmoji = emoji_view.showFromHotkey;
     pub const showingEmoji = emoji_view.showing;
+
+    /// Whether the next frame is the emoji grid with none of its pictures
+    /// made yet: the first time, and after an unload. Rendering a screen of
+    /// them takes about 15 ms.
+    pub fn emojiPicturesMissing(p: *const Palette) bool {
+        return p.showingEmoji() and p.glyphs.count() == 0;
+    }
     pub const setEmojiPrefs = emoji_view.setPrefs;
     pub const setInsertSupport = emoji_view.setSupport;
     /// Whether the help was ever opened, read by the agent in the background.

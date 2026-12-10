@@ -435,7 +435,7 @@ pub const Agent = struct {
             log.info("zeigt {t}: Fenster neu angelegt in {d} µs", .{ view, nowUs() - start_us });
         } else log.info("zeigt {t}", .{view});
         a.show_started_us = start_us;
-        panel.show(w);
+        panel.show(w, a.palette.emojiPicturesMissing());
         a.visible = true;
         // The icons the palette shows are wanted now; later shows have them.
         if (!a.icons_wanted) {

@@ -38,6 +38,23 @@ fn expectInserted(h: *Harness, glyph: []const u8) !void {
     try testing.expectEqualStrings(glyph, out[0].insert);
 }
 
+test "the emoji grid's pictures are missing until a frame made them" {
+    var h: Harness = undefined;
+    try h.init(&.{});
+    defer h.deinit();
+    // The app list needs none.
+    try testing.expect(!h.palette.emojiPicturesMissing());
+    try h.palette.showEmoji();
+    try testing.expect(h.palette.emojiPicturesMissing());
+    h.t.frame();
+    try testing.expect(!h.palette.emojiPicturesMissing());
+    // Closing keeps the ones the next open shows first; an unload keeps none.
+    try h.palette.closed(0);
+    try testing.expect(!h.palette.emojiPicturesMissing());
+    h.palette.unloaded();
+    try testing.expect(h.palette.emojiPicturesMissing());
+}
+
 test "a click on a cell inserts the emoji" {
     var h: Harness = undefined;
     try h.init(&.{});

@@ -120,12 +120,28 @@ fn roundContent(win: objc.Object) void {
 /// the panel has the keys and the field its caret, and committed with it.
 /// The frame a hidden panel showed last (the emoji grid after the emoji
 /// picker) is never seen, and no frame is drawn twice.
-pub fn show(w: *nanoui.Window) void {
+///
+/// `costly`: the palette's next frame has a lot to make first (the emoji
+/// grid's pictures, when none are cached). It is then laid out once before
+/// the panel is ordered front. AppKit tells the panel that it has the keys
+/// from inside `makeKeyAndOrderFront:`, and nanoui lays the palette out
+/// there; when that takes 15 ms, AppKit often takes 10 to 25 ms more
+/// before it returns.
+pub fn show(w: *nanoui.Window, costly: bool) void {
     const pool = objc.Pool.push();
     defer pool.pop();
     centerOnPointerScreen(w.nswindow);
+    if (costly) layOutHidden(w);
     w.show();
     drawShown(w);
+}
+
+/// One frame of a hidden panel: nanoui lays it out and presents nothing.
+/// What the frame made (pictures, shaped text) is there for the next one.
+fn layOutHidden(w: *nanoui.Window) void {
+    const s = w.surface orelse return;
+    if (w.isVisible()) return;
+    s.frame();
 }
 
 /// Draws the frame the panel comes on screen with, in the show's
