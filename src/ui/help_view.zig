@@ -10,13 +10,12 @@
 //! nothing is loaded for them.
 const std = @import("std");
 const build_options = @import("build_options");
-const nanoui = @import("nanoui");
-const ui = nanoui.ui;
 const core = @import("../core.zig");
 const theme = @import("theme.zig");
 const texts = @import("texts.zig");
 const palette = @import("palette.zig");
 const Palette = palette.Palette;
+const FooterModel = palette.FooterModel;
 const Language = core.Language;
 
 /// The query that opens the help.
@@ -34,6 +33,11 @@ pub const Topic = struct {
     /// Whether `↵` puts `example` into the search field. The keys topic
     /// shows key combinations, not a query.
     tryable: bool = true,
+
+    /// Whether the glyph is an emoji, drawn in colour.
+    pub fn isEmoji(t: Topic) bool {
+        return std.mem.eql(u8, t.glyph, emoji_glyph);
+    }
 };
 
 pub const topic_count = texts.help_topic_count;
@@ -136,61 +140,30 @@ pub fn confirm(p: *Palette) !void {
     p.help.example = t.example;
 }
 
-fn activate(p: *Palette, index: usize) !void {
-    p.selected = index;
-    try confirm(p);
+/// A click on a topic does what `↵` on it does.
+pub fn clickTopic(p: *Palette, i: usize) void {
+    if (!p.help.showing or i >= topic_count) return;
+    p.selected = i;
+    confirm(p) catch p.beep();
 }
 
-pub fn body(p: *Palette, c: *ui.Context) !void {
-    const list = ui.div(c).column().wFull();
-    defer list.end();
-    for (0..topic_count) |i| try topicRow(p, c, topic(p.lang, p.numbers, i), i);
+/// A click on the `? Hilfe` of the header opens the help.
+pub fn clickHint(p: *Palette) void {
+    open(p) catch p.beep();
 }
 
-fn topicRow(p: *Palette, c: *ui.Context, t: Topic, index: usize) !void {
-    const selected = p.selected == index;
-    const row = ui.div(c).row().wFull().h(theme.row_height).px(16).gap(12).itemsCenter().control();
-    defer row.end();
-    if (selected) _ = row.bg(theme.selection) else _ = row.hover(theme.surface);
-    if (row.clicked()) try activate(p, index);
-    if (std.mem.eql(u8, t.glyph, emoji_glyph))
-        palette.commandTile(p, c, t.glyph)
-    else
-        symbolTile(c, t.glyph, false);
-    {
-        const col = ui.div(c).column().grow().minW(0).gap(1);
-        defer col.end();
-        ui.text(c, t.title, .{ .size = 14.5, .line_height = 18, .color = theme.text, .truncate = .ellipsis });
-        ui.text(c, t.subtitle, .{ .size = 11, .line_height = 14, .color = theme.muted, .truncate = .ellipsis });
-    }
-    ui.text(c, t.example, .{ .size = 12, .line_height = 16, .color = theme.muted });
-    if (selected) palette.selectionBar(c, 16, 11);
-}
-
-/// A letter or symbol on a row tile; `accent` for the "Hilfe" row.
-pub fn symbolTile(c: *ui.Context, glyph: []const u8, accent: bool) void {
-    const tile = ui.div(c).size(theme.row_icon_size, theme.row_icon_size).rounded(7)
-        .bg(if (accent) theme.selection_overlay else theme.surface).center();
-    defer tile.end();
-    ui.text(c, glyph, .{
-        .size = if (accent) 14 else 13,
-        .weight = if (accent) .bold else .semibold,
-        .color = if (accent) theme.accent else theme.text,
+/// The topics and the version, and the keys of the selected topic.
+pub fn footerModel(p: *const Palette) FooterModel {
+    const tryable = topic(p.lang, p.numbers, @min(p.selected, topic_count - 1)).tryable;
+    return .text(footerLabel(p.lang), theme.muted, switch (p.lang) {
+        inline else => |l| footerHints(l, tryable),
     });
 }
 
-/// The footer's label, drawn here, and its hints.
-pub fn footer(p: *Palette, c: *ui.Context, buf: *[6][]const u8) []const []const u8 {
-    const t = texts.of(p.lang);
-    ui.text(c, footerLabel(p.lang), .{ .size = 11, .color = theme.muted, .truncate = .ellipsis });
-    buf[0] = t.hint_navigate;
-    if (!topic(p.lang, p.numbers, @min(p.selected, topic_count - 1)).tryable) {
-        buf[1] = t.hint_close;
-        return buf[0..2];
-    }
-    buf[1] = t.hint_try;
-    buf[2] = t.hint_close;
-    return buf[0..3];
+fn footerHints(comptime lang: Language, tryable: bool) []const []const u8 {
+    const t = comptime texts.comptimeOf(lang);
+    if (!tryable) return comptime &.{ t.hint_navigate, t.hint_close };
+    return comptime &.{ t.hint_navigate, t.hint_try, t.hint_close };
 }
 
 /// The topics and the version of the running binary.
@@ -215,19 +188,6 @@ pub fn showsHint(p: *const Palette) bool {
     return p.text().len == 0 and p.block == null and !p.emoji.active();
 }
 
-/// `? Hilfe` at the right of the header; a click opens the help.
-pub fn hint(p: *Palette, c: *ui.Context) !void {
-    const box = ui.div(c).row().gap(6).itemsCenter().control();
-    defer box.end();
-    if (box.clicked()) try open(p);
-    {
-        const key = ui.div(c).px(6).py(1).rounded(5).bg(theme.surface).border(theme.border).borderW(1);
-        defer key.end();
-        ui.text(c, query, .{ .size = 11, .line_height = 16, .weight = .medium, .color = theme.muted });
-    }
-    ui.text(c, texts.of(p.lang).help_title, .{ .size = 11, .line_height = 16, .color = theme.placeholder });
-}
-
 /// The footer tip of the empty app search, until the help was opened once (H6).
 pub fn tip(p: *const Palette) ?[]const u8 {
     if (p.help.seen != false) return null;
@@ -246,4 +206,84 @@ test "only a lone question mark opens the help" {
 test "help and hilfe are whole words in any case" {
     for ([_][]const u8{ "help", "Hilfe", "HELP", " hilfe " }) |w| try std.testing.expect(isHelpWord(w));
     for ([_][]const u8{ "hi", "helper", "hilfen", "help me" }) |w| try std.testing.expect(!isHelpWord(w));
+}
+
+test "a click tries a topic, and the footer names its keys" {
+    var t: palette.TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
+    const de = texts.de;
+    // Without the help on screen there is no topic to click.
+    clickTopic(p, 0);
+    try std.testing.expectEqualStrings("", p.text());
+    clickHint(p);
+    try std.testing.expectEqualStrings("?", p.text());
+    try std.testing.expectEqual(palette.Screen.help, p.screen());
+    try t.expectLabel(footerLabel(.de), theme.muted);
+    try t.expectHints(&.{ de.hint_navigate, de.hint_try, de.hint_close });
+    clickTopic(p, keys_topic);
+    try std.testing.expectEqual(@as(usize, 1), t.fake.beeps);
+    try t.expectHints(&.{ de.hint_navigate, de.hint_close });
+    clickTopic(p, calc_topic);
+    try std.testing.expectEqualStrings("1.299 € + 19 %", p.text());
+    try std.testing.expect(std.mem.endsWith(
+        u8,
+        p.footerModel(t.arena.allocator()).label.text.str,
+        " · aus der Hilfe",
+    ));
+}
+
+// nanoui: the view until AppKit's replaces it. From here to the end
+// everything goes with it.
+
+const ui = @import("nanoui").ui;
+const colors = theme.nanoui_colors;
+
+pub fn body(p: *Palette, c: *ui.Context) void {
+    const list = ui.div(c).column().wFull();
+    defer list.end();
+    for (0..topic_count) |i| topicRow(p, c, topic(p.lang, p.numbers, i), i);
+}
+
+fn topicRow(p: *Palette, c: *ui.Context, t: Topic, index: usize) void {
+    const selected = p.selected == index;
+    const row = ui.div(c).row().wFull().h(theme.row_height).px(16).gap(12).itemsCenter().control();
+    defer row.end();
+    if (selected) _ = row.bg(colors.selection) else _ = row.hover(colors.surface);
+    if (row.clicked()) clickTopic(p, index);
+    if (t.isEmoji()) palette.commandTile(p, c, t.glyph) else symbolTile(c, t.glyph, false);
+    {
+        const col = ui.div(c).column().grow().minW(0).gap(1);
+        defer col.end();
+        ui.text(c, t.title, .{ .size = 14.5, .line_height = 18, .color = colors.text, .truncate = .ellipsis });
+        ui.text(c, t.subtitle, .{ .size = 11, .line_height = 14, .color = colors.muted, .truncate = .ellipsis });
+    }
+    ui.text(c, t.example, .{ .size = 12, .line_height = 16, .color = colors.muted });
+    if (selected) palette.selectionBar(c, 16, 11);
+}
+
+/// A letter or symbol on a row tile; `accent` for the "Hilfe" row.
+pub fn symbolTile(c: *ui.Context, glyph: []const u8, accent: bool) void {
+    const tile = ui.div(c).size(theme.row_icon_size, theme.row_icon_size).rounded(7)
+        .bg(if (accent) colors.selection_overlay else colors.surface).center();
+    defer tile.end();
+    ui.text(c, glyph, .{
+        .size = if (accent) 14 else 13,
+        .weight = if (accent) .bold else .semibold,
+        .color = if (accent) colors.accent else colors.text,
+    });
+}
+
+/// `? Hilfe` at the right of the header; a click opens the help.
+pub fn hint(p: *Palette, c: *ui.Context) void {
+    const box = ui.div(c).row().gap(6).itemsCenter().control();
+    defer box.end();
+    if (box.clicked()) clickHint(p);
+    {
+        const key = ui.div(c).px(6).py(1).rounded(5).bg(colors.surface).border(colors.border).borderW(1);
+        defer key.end();
+        ui.text(c, query, .{ .size = 11, .line_height = 16, .weight = .medium, .color = colors.muted });
+    }
+    ui.text(c, texts.of(p.lang).help_title, .{ .size = 11, .line_height = 16, .color = colors.placeholder });
 }

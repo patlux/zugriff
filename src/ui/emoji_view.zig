@@ -11,15 +11,14 @@
 //! picker builds the grid from it and never waits for anything.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const nanoui = @import("nanoui");
-const ui = nanoui.ui;
 const core = @import("../core.zig");
 const emoji = core.emoji;
 const theme = @import("theme.zig");
 const texts = @import("texts.zig");
 const palette = @import("palette.zig");
 const Palette = palette.Palette;
-const log = std.log.scoped(.emoji_view);
+const FooterModel = palette.FooterModel;
+const EmptyStateModel = palette.EmptyStateModel;
 const Tone = emoji.Tone;
 const Group = emoji.Group;
 const Language = core.Language;
@@ -27,16 +26,25 @@ const Language = core.Language;
 pub const columns = 12;
 pub const cell_size: f32 = 48;
 const cell_gap: f32 = 3;
-const glyph_size: f32 = 28;
+/// The side of the picture in a cell.
+pub const glyph_size: f32 = 32;
 const section_height: f32 = 29;
 const cells_height: f32 = cell_size + cell_gap;
-const tones_height: f32 = cell_size + 12 + 2 + 4;
+/// The skin tones lie on a panel: its distance to the grid's sides and to
+/// the next line, and its padding above and below the cells.
+const tones_margin_x: f32 = 10;
+const tones_margin_bottom: f32 = 4;
+const tones_padding_y: f32 = 6;
+const tones_height: f32 = cell_size + 2 * tones_padding_y + tones_margin_bottom;
+/// The grid's distance to its left edge, and the tones' to their panel's.
+const grid_padding: f32 = 12;
 pub const category_bar_height: f32 = 37;
 /// Recently used emoji `⌘1`–`⌘9` insert.
 const quick_keys = 9;
 /// Seconds a cell is held down before its skin tones open.
 pub const long_press_delay: f32 = 0.5;
-const accent_border = theme.accent.alpha(0.6);
+/// Around the selected cell and tone.
+pub const accent_border = theme.accent.alpha(0.6);
 
 /// Whether `↵` can insert into the app in front. The agent checks this
 /// after every show; until it answers, the picker assumes it can, and the
@@ -60,13 +68,13 @@ pub const Cell = struct {
     glyph: []const u8,
 };
 
-const Line = union(enum) {
+pub const Line = union(enum) {
     section: struct { title: []const u8, detail: ?[]const u8 },
     cells: struct { start: usize, end: usize },
     /// The skin tones of the selected cell, below its row.
     tones,
 
-    fn height(l: Line) f32 {
+    pub fn height(l: Line) f32 {
         return switch (l) {
             .section => section_height,
             .cells => cells_height,
@@ -76,18 +84,18 @@ const Line = union(enum) {
 };
 
 /// A section of the grid without a query: the recent emoji or a group.
-const Section = union(enum) {
+pub const Section = union(enum) {
     recent,
     group: Group,
 
-    fn icon(s: Section) []const u8 {
+    pub fn icon(s: Section) []const u8 {
         return switch (s) {
             .recent => "🕘",
             .group => |g| g.icon(),
         };
     }
 
-    fn title(s: Section, lang: Language) []const u8 {
+    pub fn title(s: Section, lang: Language) []const u8 {
         return switch (s) {
             .recent => texts.of(lang).emoji_recent,
             .group => |g| groupTitle(g, lang),
@@ -99,12 +107,12 @@ fn groupTitle(g: Group, lang: Language) []const u8 {
     return texts.of(lang).emoji_groups[@backingInt(g)];
 }
 
-const PromptRow = enum { open_settings, copy_only };
+pub const PromptRow = enum { open_settings, copy_only };
 
 /// A cell held down with the left button.
 const Hold = struct {
     cell: usize,
-    /// `ui.Context.time` of the press.
+    /// When it was pressed, in seconds of the view's clock.
     since: f64,
     /// The skin tones opened: the release does not insert.
     fired: bool = false,
@@ -272,7 +280,8 @@ pub const Picker = struct {
         return null;
     }
 
-    fn sectionOf(k: *const Picker, cell: usize) ?usize {
+    /// The place of `cell`'s section in `sections`; null while searching.
+    pub fn sectionOf(k: *const Picker, cell: usize) ?usize {
         var found: ?usize = null;
         for (k.sections.items, 0..) |s, i| if (s.start <= cell) {
             found = i;
@@ -385,7 +394,7 @@ pub fn refresh(p: *Palette, raw: []const u8) !bool {
         const rest = try p.gpa.dupe(u8, raw[1..]);
         defer p.gpa.free(rest);
         try p.emoji.rebuild(p.gpa, rest, p.lang);
-        p.query.set(rest);
+        try p.query.set(p.gpa, rest);
         p.seen.clearRetainingCapacity();
         try p.seen.appendSlice(p.gpa, rest);
         return true;
@@ -559,82 +568,478 @@ fn answerPrompt(p: *Palette, prompt: Prompt, row: PromptRow) void {
     if (row == .open_settings) p.emit(.request_insert_permission);
 }
 
+// The mouse.
+
+/// A click in the category bar: the section `section_idx` comes to the top.
+pub fn clickCategory(p: *Palette, section_idx: usize) void {
+    const sections = p.emoji.sections.items;
+    if (section_idx < sections.len) jumpToCell(p, sections[section_idx].start);
+}
+
+/// A click on a cell inserts its emoji, as `↵` does.
+pub fn clickCell(p: *Palette, index: usize) void {
+    if (index >= p.emoji.cells.items.len) return;
+    selectCell(p, index);
+    confirm(p);
+}
+
+/// A right-click (or Control-click) selects the cell and opens its skin
+/// tones, or closes them when they are open for it.
+pub fn rightClickCell(p: *Palette, index: usize) void {
+    const k = &p.emoji;
+    if (index >= k.cells.items.len) return;
+    k.hold = null;
+    if (index == k.selected and k.tones != null) return k.closeTones();
+    selectCell(p, index);
+    toggleTones(p);
+}
+
+/// The left button went down on cell `index`, at `now_s` seconds of any
+/// clock that only `holdTick` shares. The view asks `holdTick` again after
+/// `long_press_delay`, and `releaseCell` when the button comes up.
+pub fn holdStart(p: *Palette, index: usize, now_s: f64) void {
+    p.emoji.hold = .{ .cell = index, .since = now_s };
+}
+
+/// The button is still down on cell `index`: once `long_press_delay` is
+/// over its skin tones open, while the pointer is on it (`armed`). True in
+/// the moment they open; an emoji without skin tones never does.
+pub fn holdTick(p: *Palette, index: usize, now_s: f64, armed: bool) bool {
+    const k = &p.emoji;
+    if (index >= k.cells.items.len or !emoji.get(k.cells.items[index].emoji).hasTones()) return false;
+    if (!armed or (holdRemaining(p, index, now_s) orelse return false) > 0) return false;
+    k.hold.?.fired = true;
+    selectCell(p, index);
+    if (!(k.openTones(p.gpa) catch false)) p.beep();
+    return true;
+}
+
+/// Seconds until the long press on cell `index` fires; null when that cell
+/// is not held or has fired.
+fn holdRemaining(p: *const Palette, index: usize, now_s: f64) ?f32 {
+    const h = p.emoji.hold orelse return null;
+    if (h.cell != index or h.fired) return null;
+    const waited: f32 = @floatCast(now_s - h.since);
+    return if (waited + 1e-4 < long_press_delay) long_press_delay - waited else 0;
+}
+
+/// The press ends without a click: the button came up somewhere else.
+pub fn holdCancel(p: *Palette) void {
+    p.emoji.hold = null;
+}
+
+/// The button came up on the cell it went down on: a click, unless the long
+/// press opened the skin tones. Returns whether it was one.
+pub fn releaseCell(p: *Palette, index: usize) bool {
+    const fired = if (p.emoji.hold) |h| h.cell == index and h.fired else false;
+    p.emoji.hold = null;
+    if (fired) return false;
+    clickCell(p, index);
+    return true;
+}
+
+/// A click on one of the open skin tones inserts the emoji in it.
+pub fn clickTone(p: *Palette, tone: Tone) void {
+    if (p.emoji.tones == null) return;
+    p.emoji.tones = tone;
+    confirm(p);
+}
+
+/// A click on an answer to the permission question.
+pub fn clickPromptRow(p: *Palette, row: PromptRow) void {
+    const prompt = p.emoji.prompt orelse return;
+    answerPrompt(p, prompt, row);
+}
+
+// What the views show. Strings are in the arena `a` or live as long as the
+// grid.
+
+/// An answer to the permission question (Z4).
+pub const PromptRowModel = struct {
+    row: PromptRow,
+    icon: []const u8,
+    title: []const u8,
+    detail: []const u8,
+    key: []const u8,
+    selected: bool,
+};
+
 /// The footer: the selected emoji with name and shortcode, and the keys.
-pub fn footer(p: *Palette, c: *ui.Context, buf: *[6][]const u8) []const []const u8 {
+pub fn footerModel(p: *const Palette, a: Allocator) FooterModel {
     const k = &p.emoji;
     const t = texts.of(p.lang);
-    if (k.prompt != null) {
-        footerText(c, t.emoji_permission_needed, theme.muted);
-        return hints(buf, &.{ t.hint_select, t.hint_confirm, t.hint_copy_cmd, t.hint_back });
-    }
-    if (k.tones != null) {
-        selectedLabel(p, c);
-        return hints(buf, &.{ t.hint_tone, t.hint_insert_remember, t.hint_tab_back });
-    }
-    const cell = k.selectedCell() orelse {
-        footerText(c, t.emoji_none, theme.muted);
-        return hints(buf, &.{t.hint_close});
-    };
-    if (k.support == .secure_input) {
-        footerText(c, t.secure_input, theme.accent);
-        return hints(buf, &.{ t.hint_copy, t.hint_close });
-    }
-    var n: usize = 0;
-    if (emoji.get(cell.emoji).hasTones()) {
-        buf[n] = t.hint_tones;
-        n += 1;
-    }
-    for ([_][]const u8{ t.hint_insert, t.hint_copy_cmd, t.hint_close }) |h| {
-        buf[n] = h;
-        n += 1;
-    }
-    selectedLabel(p, c);
-    return buf[0..n];
-}
-
-/// `list` copied into `buf`: the footer's hints outlive this call.
-fn hints(buf: *[6][]const u8, list: []const []const u8) []const []const u8 {
-    @memcpy(buf[0..list.len], list);
-    return buf[0..list.len];
-}
-
-fn footerText(c: *ui.Context, s: []const u8, color: ui.Color) void {
-    ui.text(c, s, .{ .size = 11, .color = color, .truncate = .ellipsis });
-}
-
-fn selectedLabel(p: *Palette, c: *ui.Context) void {
-    const k = &p.emoji;
-    const cell = k.selectedCell() orelse return;
+    if (k.prompt != null) return .text(
+        t.emoji_permission_needed,
+        theme.muted,
+        palette.hintList(a, &.{ t.hint_select, t.hint_confirm, t.hint_copy_cmd, t.hint_back }),
+    );
+    const cell = k.selectedCell() orelse
+        return .text(t.emoji_none, theme.muted, palette.hintList(a, &.{t.hint_close}));
     const entry = emoji.get(cell.emoji);
-    const glyph = if (k.tones) |tone| entry.withTone(tone) else cell.glyph;
+    if (k.tones) |tone| return preview(
+        p,
+        a,
+        entry,
+        entry.withTone(tone),
+        &.{ t.hint_tone, t.hint_insert_remember, t.hint_tab_back },
+    );
+    if (k.support == .secure_input)
+        return .text(t.secure_input, theme.accent, palette.hintList(a, &.{ t.hint_copy, t.hint_close }));
+    const all = [_][]const u8{ t.hint_tones, t.hint_insert, t.hint_copy_cmd, t.hint_close };
+    return preview(p, a, entry, cell.glyph, if (entry.hasTones()) &all else all[1..]);
+}
+
+fn preview(
+    p: *const Palette,
+    a: Allocator,
+    entry: emoji.Emoji,
+    glyph: []const u8,
+    hints: []const []const u8,
+) FooterModel {
     var codes: std.ArrayList(u8) = .empty;
     var it = entry.shortcodes();
-    // Shortcodes are a hint; a full frame arena just shortens the list.
+    // Shortcodes are a hint; a full arena just shortens the list.
     while (it.next()) |code| codes.print(
-        c.alloc(),
+        a,
         "{s}:{s}:",
         .{ if (codes.items.len > 0) " " else "", code },
     ) catch break;
-    const row = ui.div(c).row().gap(6).itemsCenter().minW(0).grow().clip();
-    defer row.end();
-    p.glyphs.draw(c, glyph, 16);
-    ui.text(c, entry.nameIn(p.lang), .{ .size = 11, .color = theme.text });
-    ui.text(c, codes.items, .{ .size = 11, .color = theme.placeholder, .truncate = .ellipsis });
+    return .{
+        .label = .{ .emoji = .{ .glyph = glyph, .name = entry.nameIn(p.lang), .shortcodes = codes.items } },
+        .hints = palette.hintList(a, hints),
+    };
 }
 
-/// The grid, or the permission prompt, or the empty state.
-pub fn body(p: *Palette, c: *ui.Context) !void {
+/// The body when no emoji matches the search.
+pub fn emptyStateModel(p: *const Palette, a: Allocator) EmptyStateModel {
+    return .{
+        .title = texts.print("emoji_empty", a, p.lang, .{searchOf(p.emoji.query.items)}),
+        .detail = texts.of(p.lang).emoji_empty_detail,
+    };
+}
+
+/// The answers to the permission question, below its title and text; null
+/// while it is not asked.
+pub fn promptRows(p: *const Palette, a: Allocator) ?[2]PromptRowModel {
+    const prompt = p.emoji.prompt orelse return null;
+    const t = texts.of(p.lang);
+    return .{
+        .{
+            .row = .open_settings,
+            .icon = "⚙️",
+            .title = t.prompt_settings,
+            .detail = texts.print("prompt_settings_detail", a, p.lang, .{prompt.glyph}),
+            .key = "↵",
+            .selected = prompt.row == .open_settings,
+        },
+        .{
+            .row = .copy_only,
+            .icon = "📋",
+            .title = t.prompt_copy_only,
+            .detail = texts.print("prompt_copy_detail", a, p.lang, .{prompt.glyph}),
+            .key = "⌘↵",
+            .selected = prompt.row == .copy_only,
+        },
+    };
+}
+
+// The grid's geometry, in points from the top left of its content; y grows
+// downwards.
+
+pub const Rect = struct {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+
+    pub fn contains(r: Rect, x: f32, y: f32) bool {
+        return x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h;
+    }
+};
+
+/// What a point of the grid is on.
+pub const GridHit = union(enum) { cell: usize, tone: Tone };
+
+/// The top of every line.
+pub fn lineOffsets(k: *const Picker, a: Allocator) Allocator.Error![]f32 {
+    const tops = try a.alloc(f32, k.lines.items.len);
+    var y: f32 = 0;
+    for (k.lines.items, tops) |l, *top| {
+        top.* = y;
+        y += l.height();
+    }
+    return tops;
+}
+
+pub fn totalHeight(k: *const Picker) f32 {
+    return lineTop(k, k.lines.items.len);
+}
+
+fn lineTop(k: *const Picker, line: usize) f32 {
+    var y: f32 = 0;
+    for (k.lines.items[0..line]) |l| y += l.height();
+    return y;
+}
+
+fn columnX(column: usize) f32 {
+    return grid_padding + @as(f32, @floatFromInt(column)) * (cell_size + cell_gap);
+}
+
+/// The place of the cell `index`; null when there is no such cell.
+pub fn cellRect(k: *const Picker, index: usize) ?Rect {
+    if (index >= k.cell_lines.items.len) return null;
+    const line = k.cell_lines.items[index];
+    const x = columnX(index - k.lines.items[line].cells.start);
+    return .{ .x = x, .y = lineTop(k, line), .w = cell_size, .h = cell_size };
+}
+
+/// The place of a skin tone; null while the tones are closed.
+pub fn toneRect(k: *const Picker, tone: Tone) ?Rect {
+    for (k.lines.items, 0..) |l, i| if (l == .tones) return .{
+        .x = tones_margin_x + columnX(tone.index()),
+        .y = lineTop(k, i) + tones_padding_y,
+        .w = cell_size,
+        .h = cell_size,
+    };
+    return null;
+}
+
+/// The cell or skin tone at a point; null in a gap, on a title and outside.
+pub fn hitTestGrid(k: *const Picker, x: f32, y: f32) ?GridHit {
+    var top: f32 = 0;
+    for (k.lines.items) |l| {
+        const bottom = top + l.height();
+        if (y >= bottom) {
+            top = bottom;
+            continue;
+        }
+        switch (l) {
+            .section => {},
+            .cells => |r| for (r.start..r.end) |i| {
+                const cell: Rect = .{ .x = columnX(i - r.start), .y = top, .w = cell_size, .h = cell_size };
+                if (cell.contains(x, y)) return .{ .cell = i };
+            },
+            .tones => for (0..Tone.count) |i| {
+                const tone = Tone.fromIndex(i).?;
+                if (toneRect(k, tone)) |r| if (r.contains(x, y)) return .{ .tone = tone };
+            },
+        }
+        return null;
+    }
+    return null;
+}
+
+/// Where the last key or click scrolls the grid, which shows `view_h` points
+/// from `offset` on, always within its content. `tops` are the
+/// `lineOffsets`. The request is done after this.
+pub fn takeScroll(k: *Picker, tops: []const f32, offset: f32, view_h: f32) f32 {
+    const lines = k.lines.items;
+    var y = offset;
+    switch (k.scroll) {
+        .none => {},
+        .line_top => |line| if (tops.len > 0) {
+            y = tops[@min(line, tops.len - 1)];
+        },
+        .reveal => |line| if (line < tops.len) {
+            // A title brings its first row along.
+            const last = if (line + 1 < lines.len and lines[line] == .section) line + 1 else line;
+            y = palette.scrollToShow(tops[line], tops[last] + lines[last].height(), offset, view_h) orelse offset;
+        },
+    }
+    k.scroll = .none;
+    return std.math.clamp(y, 0, @max(0, totalHeight(k) - view_h));
+}
+
+const testing = std.testing;
+const TestPalette = palette.TestPalette;
+
+test "the footer previews the selected emoji with its keys" {
+    var t: TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
+    const de = texts.de;
+    try p.setUserQuery(":daumen hoch");
+    const label = footerModel(p, t.arena.allocator()).label.emoji;
+    try testing.expectEqualStrings("👍", label.glyph);
+    try testing.expectEqualStrings("Daumen hoch", label.name);
+    try testing.expect(std.mem.startsWith(u8, label.shortcodes, ":"));
+    try t.expectHints(&.{ de.hint_tones, de.hint_insert, de.hint_copy_cmd, de.hint_close });
+    toggleTones(p);
+    try t.expectHints(&.{ de.hint_tone, de.hint_insert_remember, de.hint_tab_back });
+    p.emoji.closeTones();
+    setSupport(p, .secure_input);
+    try t.expectLabel(de.secure_input, theme.accent);
+    try p.setUserQuery("qqqq");
+    try t.expectLabel("0 Emoji", theme.muted);
+    try testing.expectEqualStrings("Kein Emoji für „qqqq“", emptyStateModel(p, t.arena.allocator()).title);
+}
+
+test "a held cell opens its skin tones once and its release inserts nothing" {
+    var t: TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
+    try p.setUserQuery(":daumen hoch");
+    holdStart(p, 0, 10);
+    try testing.expect(!holdTick(p, 0, 10.3, true));
+    // The pointer left the cell for a moment.
+    try testing.expect(!holdTick(p, 0, 10.5, false));
+    try testing.expect(!holdTick(p, 1, 10.5, true));
+    try testing.expect(p.emoji.tones == null);
+    try testing.expect(holdTick(p, 0, 10.5, true));
+    try testing.expect(p.emoji.tones != null);
+    try testing.expect(!holdTick(p, 0, 11, true));
+    try testing.expect(!releaseCell(p, 0));
+    try testing.expect(p.emoji.tones != null);
+    try testing.expectEqual(@as(usize, 0), t.fake.output().len);
+    // A short press is a click; a cancelled one is nothing, also for a late tick.
+    holdStart(p, 0, 20);
+    try testing.expect(releaseCell(p, 0));
+    try testing.expectEqualStrings("👍", t.fake.output()[0].insert);
+    holdStart(p, 0, 30);
+    holdCancel(p);
+    try testing.expect(!holdTick(p, 0, 31, true));
+    try testing.expect(p.emoji.tones == null);
+}
+
+test "a held cell without skin tones stays a click" {
+    var t: TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
+    try p.setUserQuery(":herz");
+    holdStart(p, 0, 0);
+    try testing.expect(!holdTick(p, 0, 1, true));
+    try testing.expectEqual(@as(usize, 0), t.fake.beeps);
+    try testing.expect(releaseCell(p, 0));
+    try testing.expectEqual(@as(usize, 1), t.fake.output().len);
+}
+
+test "clicks on tones, categories and cells that are not there do nothing" {
+    var t: TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
+    try showFromHotkey(p);
+    clickCategory(p, 1);
+    try testing.expectEqual(p.emoji.sections.items[1].start, p.emoji.selected);
+    try testing.expectEqual(@as(?usize, 1), p.emoji.sectionOf(p.emoji.selected));
+    clickCategory(p, p.emoji.sections.items.len);
+    clickCell(p, p.emoji.cells.items.len);
+    rightClickCell(p, p.emoji.cells.items.len);
+    clickTone(p, .default);
+    clickPromptRow(p, .copy_only);
+    try testing.expectEqual(p.emoji.sections.items[1].start, p.emoji.selected);
+    try testing.expectEqual(@as(usize, 0), t.fake.output().len);
+
+    try p.setUserQuery("daumen hoch");
+    rightClickCell(p, 0);
+    const tone = Tone.fromIndex(3).?;
+    clickTone(p, tone);
+    const want = emoji.get(p.emoji.cells.items[0].emoji).withTone(tone);
+    try testing.expectEqualStrings(want, t.fake.output()[0].insert);
+    try testing.expectEqual(tone, p.emoji.prefs.tone);
+}
+
+test "the permission question has two answers" {
+    var t: TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
+    const a = t.arena.allocator();
+    setSupport(p, .needs_permission);
+    try p.setUserQuery(":herz");
+    try testing.expect(promptRows(p, a) == null);
+    clickCell(p, 0);
+    const rows = promptRows(p, a).?;
+    try testing.expect(rows[0].selected and !rows[1].selected);
+    try testing.expect(std.mem.find(u8, rows[1].detail, p.emoji.prompt.?.glyph) != null);
+    try t.expectLabel(texts.de.emoji_permission_needed, theme.muted);
+    vertical(p, true);
+    try testing.expect(promptRows(p, a).?[1].selected);
+    clickPromptRow(p, .open_settings);
+    const out = t.fake.output();
+    try testing.expect(out[0] == .copy and out[1] == .request_insert_permission);
+    try testing.expect(promptRows(p, a) == null);
+}
+
+test "every cell and tone is hit in its place, gaps and titles are not" {
+    var t: TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
     const k = &p.emoji;
-    if (k.prompt) |prompt| return promptBody(p, c, prompt);
+    const a = t.arena.allocator();
+    try showFromHotkey(p);
+    const tops = try lineOffsets(k, a);
+    try testing.expectEqual(k.lines.items.len, tops.len);
+    try testing.expectEqual(totalHeight(k), tops[tops.len - 1] + k.lines.items[tops.len - 1].height());
+    for (0..k.cells.items.len) |i| {
+        const r = cellRect(k, i).?;
+        try testing.expectEqual(tops[k.cell_lines.items[i]], r.y);
+        try testing.expectEqual(GridHit{ .cell = i }, hitTestGrid(k, r.x + r.w / 2, r.y + r.h / 2).?);
+        try testing.expect(hitTestGrid(k, r.x + r.w + 1, r.y) == null);
+        try testing.expect(hitTestGrid(k, r.x, r.y + r.h + 1) == null);
+    }
+    try testing.expect(cellRect(k, k.cells.items.len) == null);
+    try testing.expect(hitTestGrid(k, 20, 5) == null);
+    try testing.expect(hitTestGrid(k, 20, -5) == null);
+    try testing.expect(hitTestGrid(k, 20, totalHeight(k) + 5) == null);
+
+    try p.setUserQuery("daumen hoch");
+    try testing.expect(toneRect(k, .default) == null);
+    toggleTones(p);
+    for (0..Tone.count) |i| {
+        const tone = Tone.fromIndex(i).?;
+        const r = toneRect(k, tone).?;
+        try testing.expectEqual(GridHit{ .tone = tone }, hitTestGrid(k, r.x + 1, r.y + 1).?);
+    }
+}
+
+test "the grid scrolls once to what a key selected, within its content" {
+    var t: TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
+    const k = &p.emoji;
+    try showFromHotkey(p);
+    const tops = try lineOffsets(k, t.arena.allocator());
+    const view_h: f32 = 260;
+    try testing.expectEqual(@as(f32, 0), takeScroll(k, tops, 500, view_h));
+    try testing.expectEqual(@as(f32, 500), takeScroll(k, tops, 500, view_h));
+    // ← brings the first row back with its title.
+    k.selected = 1;
+    step(p, false);
+    try testing.expectEqual(@as(f32, 0), takeScroll(k, tops, 500, view_h));
+    clickCategory(p, 2);
+    const section = k.cell_lines.items[k.selected] - 1;
+    try testing.expectEqual(tops[section], takeScroll(k, tops, 0, view_h));
+    clickCategory(p, k.sections.items.len - 1);
+    k.selected = k.cells.items.len - 1;
+    k.revealSelected();
+    try testing.expectEqual(totalHeight(k) - view_h, takeScroll(k, tops, 0, view_h));
+    try testing.expectEqual(totalHeight(k) - view_h, takeScroll(k, tops, 1e9, view_h));
+}
+
+// nanoui: the view until AppKit's replaces it. From here to the end
+// everything goes with it.
+
+const ui = @import("nanoui").ui;
+const colors = theme.nanoui_colors;
+const nanoui_accent_border = theme.nanouiColor(accent_border);
+const log = std.log.scoped(.emoji_view);
+
+/// The grid, or the permission prompt, or the empty state.
+pub fn body(p: *Palette, c: *ui.Context) void {
+    const k = &p.emoji;
+    if (promptRows(p, c.alloc())) |rows| return promptBody(p, c, &rows);
     if (k.cells.items.len == 0) {
+        const m = emptyStateModel(p, c.alloc());
         const box = ui.div(c).column().sizeFull().center().gap(6);
         defer box.end();
-        ui.text(
-            c,
-            texts.print(c, p.lang, "emoji_empty", .{searchOf(k.query.items)}),
-            .{ .size = 15, .color = theme.text },
-        );
-        ui.text(c, texts.of(p.lang).emoji_empty_detail, .{ .size = 12, .color = theme.muted });
+        ui.text(c, m.title, .{ .size = 15, .color = colors.text });
+        ui.text(c, m.detail, .{ .size = 12, .color = colors.muted });
         return;
     }
     if (k.sections.items.len > 0) categoryBar(p, c);
@@ -650,19 +1055,19 @@ fn categoryBar(p: *Palette, c: *ui.Context) void {
         for (k.sections.items, 0..) |s, i| {
             const tab = ui.div(c).size(30, 28).rounded(6).center().control();
             defer tab.end();
-            if (current == i) _ = tab.bg(theme.selection) else _ = tab.hover(theme.surface);
-            if (tab.clicked()) jumpToCell(p, s.start);
+            if (current == i) _ = tab.bg(colors.selection) else _ = tab.hover(colors.surface);
+            if (tab.clicked()) clickCategory(p, i);
             p.glyphs.draw(c, s.section.icon(), 18);
         }
         ui.spacer(c);
         ui.text(
             c,
             if (current) |i| k.sections.items[i].section.title(p.lang) else "",
-            .{ .size = 11, .color = theme.placeholder },
+            .{ .size = 11, .color = colors.placeholder },
         );
-        ui.text(c, "⌥←→", .{ .size = 11, .color = theme.muted });
+        ui.text(c, "⌥←→", .{ .size = 11, .color = colors.muted });
     }
-    ui.div(c).wFull().h(1).bg(theme.border).end();
+    ui.div(c).wFull().h(1).bg(colors.border).end();
 }
 
 /// The lines in view of a scrolling box, with room for those above and
@@ -671,43 +1076,26 @@ fn grid(p: *Palette, c: *ui.Context) void {
     const k = &p.emoji;
     const id = c.peekId(null);
     const view_h = if (c.rects.get(id)) |r| r.h else 260;
-    var offset = c.scroll.get(id) orelse 0;
-    var tops: std.ArrayList(f32) = .empty;
-    var y: f32 = 0;
-    for (k.lines.items) |l| {
-        tops.append(c.alloc(), y) catch return;
-        y += l.height();
-    }
-    const total = y;
-    switch (k.scroll) {
-        .none => {},
-        .line_top => |line| offset = tops.items[@min(line, tops.items.len - 1)],
-        .reveal => |line| if (line < tops.items.len) {
-            const top = tops.items[line];
-            const end_line = if (line + 1 < k.lines.items.len and k.lines.items[line] == .section) line + 1 else line;
-            const bottom = tops.items[end_line] + k.lines.items[end_line].height();
-            if (top < offset) offset = top else if (bottom > offset + view_h) offset = bottom - view_h;
-        },
-    }
-    k.scroll = .none;
-    offset = std.math.clamp(offset, 0, @max(0, total - view_h));
+    const tops = lineOffsets(k, c.alloc()) catch return;
+    const total = totalHeight(k);
+    const offset = takeScroll(k, tops, c.scroll.get(id) orelse 0, view_h);
     c.scroll.put(c.gpa, id, offset) catch |e| log.warn("Emoji-Raster: Scrollposition verloren: {t}", .{e});
 
     const box = ui.div(c).column().wFull().grow().scrollY();
     defer box.end();
     var first: usize = 0;
-    while (first + 1 < tops.items.len and tops.items[first + 1] <= offset) first += 1;
-    if (tops.items[first] > 0) ui.div(c).wFull().h(tops.items[first]).end();
+    while (first + 1 < tops.len and tops[first + 1] <= offset) first += 1;
+    if (tops[first] > 0) ui.div(c).wFull().h(tops[first]).end();
     // A cell may open or close the skin tones while the lines are drawn (a
     // right-click, a long press): the lines then differ from `tops` until
     // the next pass, which the change asks for.
-    const n = tops.items.len;
+    const n = tops.len;
     var i = first;
-    while (i < n and i < k.lines.items.len and tops.items[i] < offset + view_h) : (i += 1) {
+    while (i < n and i < k.lines.items.len and tops[i] < offset + view_h) : (i += 1) {
         ui.keyInt(c, i);
         lineView(p, c, k.lines.items[i]);
     }
-    if (i < n) ui.div(c).wFull().h(total - tops.items[i]).end();
+    if (i < n) ui.div(c).wFull().h(total - tops[i]).end();
 }
 
 fn lineView(p: *Palette, c: *ui.Context, l: Line) void {
@@ -715,11 +1103,11 @@ fn lineView(p: *Palette, c: *ui.Context, l: Line) void {
         .section => |s| {
             const row = ui.div(c).row().wFull().h(section_height).px(16).pt(10).justifyBetween();
             defer row.end();
-            ui.text(c, s.title, .{ .size = 11, .line_height = 15, .color = theme.placeholder, .truncate = .ellipsis });
-            if (s.detail) |d| ui.text(c, d, .{ .size = 11, .line_height = 15, .color = theme.placeholder });
+            ui.text(c, s.title, .{ .size = 11, .line_height = 15, .color = colors.placeholder, .truncate = .ellipsis });
+            if (s.detail) |d| ui.text(c, d, .{ .size = 11, .line_height = 15, .color = colors.placeholder });
         },
         .cells => |r| {
-            const row = ui.div(c).row().wFull().h(cells_height).px(12).gap(cell_gap);
+            const row = ui.div(c).row().wFull().h(cells_height).px(grid_padding).gap(cell_gap);
             defer row.end();
             for (r.start..r.end) |i| cellView(p, c, i);
         },
@@ -734,53 +1122,31 @@ fn cellView(p: *Palette, c: *ui.Context, index: usize) void {
     const selected = index == k.selected;
     const box = ui.div(c).size(cell_size, cell_size).rounded(8).center().control();
     defer box.end();
-    if (selected) _ = box.bg(theme.selection_overlay).border(accent_border) else _ = box.hover(theme.surface);
+    if (selected)
+        _ = box.bg(colors.selection_overlay).border(nanoui_accent_border)
+    else
+        _ = box.hover(colors.surface);
     const it = box.interaction();
     if (it.right_pressed) {
         c.changed = true;
-        secondaryPress(p, index);
+        rightClickCell(p, index);
     }
-    if (it.pressed) longPress(p, c, index, it.hovered and entry.hasTones());
+    if (it.pressed) {
+        if (c.input.pressed or k.hold == null or k.hold.?.cell != index) holdStart(p, index, c.time);
+        const armed = it.hovered and entry.hasTones();
+        if (holdTick(p, index, c.time, armed)) {
+            c.changed = true;
+        } else if (armed) if (holdRemaining(p, index, c.time)) |s| c.frameIn(s);
+    }
     if (it.clicked) {
         c.changed = true;
-        const fired = if (k.hold) |h| h.cell == index and h.fired else false;
-        k.hold = null;
-        // A long press opened the skin tones: its release inserts nothing.
-        if (!fired) {
-            selectCell(p, index);
-            confirm(p);
-        }
+        _ = releaseCell(p, index);
     }
-    p.glyphs.draw(c, cell.glyph, glyph_size + 4);
+    p.glyphs.draw(c, cell.glyph, glyph_size);
     if (entry.hasTones()) ui.div(c).absolute().offset(
         cell_size - 9,
         cell_size - 9,
-    ).size(5, 5).rounded(3).bg(theme.placeholder).end();
-}
-
-/// A right-click (or Control-click) selects the cell and opens its skin
-/// tones, or closes them when they are open for it.
-fn secondaryPress(p: *Palette, index: usize) void {
-    const k = &p.emoji;
-    k.hold = null;
-    if (index == k.selected and k.tones != null) return k.closeTones();
-    selectCell(p, index);
-    toggleTones(p);
-}
-
-/// The left button held on cell `index`: after `long_press_delay` its skin
-/// tones open, as long as the pointer stays on it (`armed`).
-fn longPress(p: *Palette, c: *ui.Context, index: usize, armed: bool) void {
-    const k = &p.emoji;
-    if (c.input.pressed or k.hold == null or k.hold.?.cell != index) k.hold = .{ .cell = index, .since = c.time };
-    const h = &k.hold.?;
-    if (h.fired or !armed) return;
-    const waited: f32 = @floatCast(c.time - h.since);
-    if (waited + 1e-4 < long_press_delay) return c.frameIn(long_press_delay - waited);
-    h.fired = true;
-    c.changed = true;
-    selectCell(p, index);
-    if (!(k.openTones(p.gpa) catch false)) p.beep();
+    ).size(5, 5).rounded(3).bg(colors.placeholder).end();
 }
 
 fn tonesView(p: *Palette, c: *ui.Context) void {
@@ -788,67 +1154,76 @@ fn tonesView(p: *Palette, c: *ui.Context) void {
     const cell = k.selectedCell() orelse return;
     const entry = emoji.get(cell.emoji);
     const chosen = k.tones orelse .default;
-    const outer = ui.div(c).wFull().px(10).pb(4);
+    const outer = ui.div(c).wFull().px(tones_margin_x).pb(tones_margin_bottom);
     defer outer.end();
-    const row = ui.div(c).row().wFull().itemsCenter().gap(cell_gap).px(12).py(6).rounded(10)
-        .bg(theme.surface).border(theme.border);
+    const row = ui.div(c).row().wFull().itemsCenter().gap(cell_gap).px(grid_padding).py(tones_padding_y).rounded(10)
+        .bg(colors.surface).border(colors.border);
     defer row.end();
     for (0..Tone.count) |i| {
         const tone = Tone.fromIndex(i).?;
         const variant = ui.div(c).size(cell_size, cell_size).rounded(8).center().control();
         defer variant.end();
-        if (tone == chosen) _ = variant.bg(theme.selection_overlay).border(accent_border);
-        if (variant.clicked()) {
-            k.tones = tone;
-            confirm(p);
-        }
-        p.glyphs.draw(c, entry.withTone(tone), glyph_size + 4);
+        if (tone == chosen) _ = variant.bg(colors.selection_overlay).border(nanoui_accent_border);
+        if (variant.clicked()) clickTone(p, tone);
+        p.glyphs.draw(c, entry.withTone(tone), glyph_size);
     }
     ui.spacer(c);
-    ui.text(c, texts.of(p.lang).tones_hint, .{ .size = 11, .color = theme.muted });
+    ui.text(c, texts.of(p.lang).tones_hint, .{ .size = 11, .color = colors.muted });
 }
 
-fn promptBody(p: *Palette, c: *ui.Context, prompt: Prompt) void {
+fn promptBody(p: *Palette, c: *ui.Context, rows: []const PromptRowModel) void {
     const t = texts.of(p.lang);
     {
         const pad = ui.div(c).wFull().px(10).pt(10).pb(6);
         defer pad.end();
         const card = ui.div(c).column().wFull().gap(8).px(18).py(16).rounded(10)
-            .bg(theme.selection).border(accent_border);
+            .bg(colors.selection).border(nanoui_accent_border);
         defer card.end();
-        ui.text(c, t.prompt_title, .{ .size = 15, .line_height = 20, .color = theme.text });
-        ui.text(c, t.prompt_body, .{ .size = 12, .line_height = 18, .color = theme.muted, .wrap = true });
+        ui.text(c, t.prompt_title, .{ .size = 15, .line_height = 20, .color = colors.text });
+        ui.text(c, t.prompt_body, .{ .size = 12, .line_height = 18, .color = colors.muted, .wrap = true });
     }
-    const rows = [_]struct { PromptRow, []const u8, []const u8, []const u8, []const u8 }{
-        .{
-            .open_settings,
-            "⚙️",
-            t.prompt_settings,
-            texts.print(c, p.lang, "prompt_settings_detail", .{prompt.glyph}),
-            "↵",
-        },
-        .{
-            .copy_only,
-            "📋",
-            t.prompt_copy_only,
-            texts.print(c, p.lang, "prompt_copy_detail", .{prompt.glyph}),
-            "⌘↵",
-        },
-    };
     for (rows) |r| {
-        const selected = r[0] == prompt.row;
         const row = ui.div(c).row().wFull().h(theme.row_height).px(16).gap(12).itemsCenter().control();
         defer row.end();
-        if (selected) _ = row.bg(theme.selection) else _ = row.hover(theme.surface);
-        if (row.clicked()) answerPrompt(p, prompt, r[0]);
-        palette.commandTile(p, c, r[1]);
+        if (r.selected) _ = row.bg(colors.selection) else _ = row.hover(colors.surface);
+        if (row.clicked()) clickPromptRow(p, r.row);
+        palette.commandTile(p, c, r.icon);
         {
             const col = ui.div(c).column().grow().minW(0).gap(1);
             defer col.end();
-            ui.text(c, r[2], .{ .size = 14.5, .line_height = 18, .color = theme.text, .truncate = .ellipsis });
-            ui.text(c, r[3], .{ .size = 11, .line_height = 14, .color = theme.muted, .truncate = .ellipsis });
+            ui.text(c, r.title, .{ .size = 14.5, .line_height = 18, .color = colors.text, .truncate = .ellipsis });
+            ui.text(c, r.detail, .{ .size = 11, .line_height = 14, .color = colors.muted, .truncate = .ellipsis });
         }
-        ui.text(c, r[4], .{ .size = 11, .color = theme.muted });
-        if (selected) palette.selectionBar(c, 16, 11);
+        ui.text(c, r.key, .{ .size = 11, .color = colors.muted });
+        if (r.selected) palette.selectionBar(c, 16, 11);
     }
 }
+
+test "nanoui lays the cells and tones out where the geometry says" {
+    var h: tests_palette.Harness = undefined;
+    try h.init(&.{});
+    defer h.deinit();
+    try h.palette.showEmoji();
+    h.t.frame();
+    h.typeText("hand");
+    toggleTones(&h.palette);
+    h.t.frame();
+    const k = &h.palette.emoji;
+    var found: std.ArrayList(Rect) = .empty;
+    defer found.deinit(testing.allocator);
+    const top = theme.header_height + 1;
+    var it = h.t.ctx.rects.valueIterator();
+    while (it.next()) |r| if (r.w == cell_size and r.h == cell_size)
+        try found.append(testing.allocator, .{ .x = r.x, .y = r.y - top, .w = r.w, .h = r.h });
+    // The row of the selected cell, the tones below it and the next rows.
+    for (0..3 * columns) |i| try expectPlace(found.items, cellRect(k, i).?);
+    for (0..Tone.count) |i| try expectPlace(found.items, toneRect(k, Tone.fromIndex(i).?).?);
+}
+
+fn expectPlace(found: []const Rect, want: Rect) !void {
+    for (found) |r| if (std.meta.eql(r, want)) return;
+    std.debug.print("no box at {any}\n", .{want});
+    return error.NoBox;
+}
+
+const tests_palette = @import("tests_palette.zig");

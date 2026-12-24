@@ -28,6 +28,10 @@ test {
     _ = @import("mac/intelligence.zig");
     _ = @import("mac/priority.zig");
     _ = @import("ui/theme.zig");
+    _ = @import("ui/query_buffer.zig");
+    _ = @import("ui/palette.zig");
+    _ = @import("ui/calc_view.zig");
+    _ = @import("ui/emoji_view.zig");
     _ = @import("ui/glyphs.zig");
     _ = @import("ui/icon_files.zig");
     _ = @import("ui/tests_palette.zig");

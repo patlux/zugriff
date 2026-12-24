@@ -7,8 +7,6 @@
 //! opening the palette never calculates anything.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const nanoui = @import("nanoui");
-const ui = nanoui.ui;
 const core = @import("../core.zig");
 const calc = core.calc;
 const theme = @import("theme.zig");
@@ -16,8 +14,8 @@ const palette = @import("palette.zig");
 const help_view = @import("help_view.zig");
 const texts = @import("texts.zig");
 const Palette = palette.Palette;
+const FooterModel = palette.FooterModel;
 const Language = core.Language;
-const log = std.log.scoped(.calc_view);
 
 /// What one keystroke may spend on calculating, other readings included.
 pub const budget_ns: u64 = 10 * std.time.ns_per_ms;
@@ -32,10 +30,10 @@ const alternative_limit = 3;
 /// would stay with the agent for as long as it runs.
 const arena_kept_bytes = 64 * 1024;
 
-const card_height: f32 = 140;
-const format_row_height: f32 = 32;
-const sheet_row_height: f32 = 34;
-const sheet_total_height: f32 = 52;
+pub const card_height: f32 = 140;
+pub const format_row_height: f32 = 32;
+pub const sheet_row_height: f32 = 34;
+pub const sheet_total_height: f32 = 52;
 
 pub const Format = enum {
     /// As shown: `4.166,70`.
@@ -47,7 +45,7 @@ pub const Format = enum {
 };
 
 /// A selectable calculator row.
-const Row = union(enum) {
+pub const Row = union(enum) {
     card,
     alternative: usize,
     history: usize,
@@ -56,7 +54,7 @@ const Row = union(enum) {
 };
 
 /// A calculation kept after the palette closed with it.
-const Entry = struct {
+pub const Entry = struct {
     arena: std.heap.ArenaAllocator,
     query: []const u8,
     task: []const u8,
@@ -108,7 +106,8 @@ pub const Calculator = struct {
         _ = k.arena.reset(.{ .retain_with_limit = arena_kept_bytes });
     }
 
-    fn alternatives(k: *const Calculator) []const calc.Alternative {
+    /// The other readings on screen.
+    pub fn alternatives(k: *const Calculator) []const calc.Alternative {
         const c = k.current orelse return &.{};
         return c.alternatives[0..@min(c.alternatives.len, alternative_limit)];
     }
@@ -121,7 +120,8 @@ pub const Calculator = struct {
         return if (c.answer() != null) 1 + k.alternatives().len else 0;
     }
 
-    fn row(k: *const Calculator, selected: usize) ?Row {
+    /// What the selection `selected` stands for; null below these rows.
+    pub fn row(k: *const Calculator, selected: usize) ?Row {
         if (k.showing_history) return if (selected < k.history.items.len) .{ .history = selected } else null;
         if (k.sheet) |s| {
             if (selected < s.lines.len) return .{ .line = selected };
@@ -252,9 +252,7 @@ fn selectedAnswer(p: *Palette) ?struct { task: []const u8, answer: calc.Answer }
 pub fn editHistoryEntry(p: *Palette) !bool {
     const r = p.calc.row(p.selected) orelse return false;
     if (r != .history) return false;
-    const q = try p.gpa.dupe(u8, p.calc.history.items[r.history].query);
-    defer p.gpa.free(q);
-    try p.setQuery(q);
+    try p.setQuery(p.calc.history.items[r.history].query);
     return true;
 }
 
@@ -270,348 +268,240 @@ fn sheetTable(a: Allocator, s: calc.Sheet, lang: Language) ![]const u8 {
     return out.toOwnedSlice(a);
 }
 
-pub fn headerLabel(p: *Palette, c: *ui.Context) ?[]const u8 {
-    if (p.calc.sheet) |s| return texts.print(c, p.lang, "lines", .{s.lines.len});
+// Clicks: each selects its row and copies it as shown.
+
+/// Without a result there is nothing to click on the card.
+pub fn clickCard(p: *Palette) void {
+    if (p.calc.row(0)) |r| if (r == .card) clickRow(p, 0);
+}
+
+pub fn clickAlternative(p: *Palette, i: usize) void {
+    if (p.calc.row(1 + i)) |r| if (r == .alternative) clickRow(p, 1 + i);
+}
+
+pub fn clickHistory(p: *Palette, i: usize) void {
+    if (p.calc.row(i)) |r| if (r == .history) clickRow(p, i);
+}
+
+/// A line without a number is only selected.
+pub fn clickSheetLine(p: *Palette, i: usize) void {
+    if (p.calc.row(i)) |r| if (r == .line) clickRow(p, i);
+}
+
+pub fn clickSheetTotal(p: *Palette) void {
+    const s = p.calc.sheet orelse return;
+    if (s.total != null) clickRow(p, s.lines.len);
+}
+
+fn clickRow(p: *Palette, index: usize) void {
+    p.selected = index;
+    if (copySelected(p, .shown)) |_| {} else |_| p.beep();
+}
+
+// What the views show. Strings are in the arena `a` or live as long as the
+// calculation.
+
+/// The result card.
+pub const CardModel = struct {
+    task: []const u8,
+    task_caption: []const u8,
+    /// The result, or what is missing or wrong.
+    result: []const u8,
+    result_caption: []const u8,
+    result_color: theme.Color,
+    result_size: f32,
+    /// There is a result: a click copies it.
+    has_answer: bool,
+    /// Too long for two halves side by side: task above result.
+    stacked: bool,
+    selected: bool,
+};
+
+/// What follows below the card, above the app hits.
+pub const BelowCard = union(enum) {
+    nothing,
+    /// The other readings, under `alternativesTitle`.
+    alternatives: []const calc.Alternative,
+    /// What the keys copy (`formatRows`).
+    formats: calc.Answer,
+    /// The note why nothing converts currencies.
+    no_rates,
+};
+
+/// One line of "copy as".
+pub const FormatRow = struct { value: []const u8, label: []const u8, key: []const u8 };
+
+pub fn headerLabel(p: *const Palette, a: Allocator) ?[]const u8 {
+    if (p.calc.sheet) |s| return texts.print("lines", a, p.lang, .{s.lines.len});
     if (p.calc.showing_history) return texts.of(p.lang).history;
     return null;
 }
 
-/// The footer's label, drawn here, and its hints; null while an app hit is
-/// selected.
-pub fn footer(p: *Palette, c: *ui.Context, buf: *[6][]const u8) ?[]const []const u8 {
+/// The footer; null while an app hit is selected.
+pub fn footerModel(p: *const Palette, a: Allocator) ?FooterModel {
     const k = &p.calc;
     const t = texts.of(p.lang);
-    var label: []const u8 = undefined;
-    var hints: []const []const u8 = undefined;
     if (k.showing_history) {
         const n = k.history.items.len;
-        label = texts.count(c, p.lang, n, "calculations_one", "calculations");
-        hints = if (n == 0) fill(buf, &.{t.hint_close}) else fill(buf, &.{ t.hint_copy, t.hint_edit, t.hint_close });
-    } else if (k.sheet) |s| {
-        const shown = if (s.total) |total| total.shown(c.alloc()) catch "" else "";
-        label = if (s.total != null)
-            texts.print(c, p.lang, "sheet_total", .{ s.lines.len, shown })
-        else
-            texts.print(c, p.lang, "sheet_no_total", .{s.lines.len});
-        const without = s.lines.len - s.counted;
-        if (without > 0) label = texts.print(c, p.lang, "sheet_without", .{ label, without });
-        hints = fill(buf, &.{ t.hint_line, t.hint_copy, t.hint_table, t.hint_close });
-    } else {
-        const calculation = k.current orelse return null;
-        const on_calculation = k.row(p.selected) != null;
-        if (!on_calculation and p.results.len > 0) return null;
-        label = if (k.restored_ms) |since|
-            texts.print(c, p.lang, "last_calculation", .{ago(c, p.lang, since)})
-        else if (calculation.skipped.len > 0)
-            texts.count(c, p.lang, calculation.skipped.len, "pasted_one", "pasted")
-        else if (calculation.ambiguous != null)
-            t.two_readings
-        else if (calculation.conversion != null)
-            t.units
-        else
-            t.calculator;
-        if (help_view.origin(p)) |o| label = c.print("{s} · {s}", .{ label, o });
-        if (on_calculation) {
-            var n: usize = 0;
-            const alts = k.alternatives();
-            if (alts.len > 0) {
-                const units = for (alts) |alt| {
-                    if (alt.kind != .binary) break false;
-                } else true;
-                buf[n] = if (units) t.hint_unit else t.hint_reading;
-                n += 1;
-            }
-            for ([_][]const u8{ t.hint_copy, t.hint_number, t.hint_with_task, t.hint_close }) |h| {
-                buf[n] = h;
-                n += 1;
-            }
-            hints = buf[0..n];
-        } else hints = fill(buf, &.{t.hint_close});
+        return .text(
+            texts.count("calculations_one", "calculations", a, p.lang, n),
+            theme.muted,
+            if (n == 0)
+                palette.hintList(a, &.{t.hint_close})
+            else
+                palette.hintList(a, &.{ t.hint_copy, t.hint_edit, t.hint_close }),
+        );
     }
-    ui.text(c, label, .{ .size = 11, .color = theme.muted, .truncate = .ellipsis });
-    return hints;
+    if (k.sheet) |s| return .text(
+        sheetLabel(a, p.lang, s),
+        theme.muted,
+        palette.hintList(a, &.{ t.hint_line, t.hint_copy, t.hint_table, t.hint_close }),
+    );
+
+    const calculation = k.current orelse return null;
+    const on_calculation = k.row(p.selected) != null;
+    if (!on_calculation and p.results.len > 0) return null;
+    var label: []const u8 = if (k.restored_ms) |since|
+        texts.print("last_calculation", a, p.lang, .{ago(a, p.lang, since)})
+    else if (calculation.skipped.len > 0)
+        texts.count("pasted_one", "pasted", a, p.lang, calculation.skipped.len)
+    else if (calculation.ambiguous != null)
+        t.two_readings
+    else if (calculation.conversion != null)
+        t.units
+    else
+        t.calculator;
+    if (help_view.origin(p)) |o| label = a.print("{s} · {s}", .{ label, o }) catch label;
+    if (!on_calculation) return .text(label, theme.muted, palette.hintList(a, &.{t.hint_close}));
+    const alts = k.alternatives();
+    const units = for (alts) |alt| {
+        if (alt.kind != .binary) break false;
+    } else true;
+    const all = [_][]const u8{
+        if (units) t.hint_unit else t.hint_reading,
+        t.hint_copy,
+        t.hint_number,
+        t.hint_with_task,
+        t.hint_close,
+    };
+    // Without other readings there is nothing to choose with ↑ and ↓.
+    return .text(label, theme.muted, palette.hintList(a, if (alts.len > 0) &all else all[1..]));
 }
 
-/// `list` copied into `buf`: the footer's hints outlive this call.
-fn fill(buf: *[6][]const u8, list: []const []const u8) []const []const u8 {
-    @memcpy(buf[0..list.len], list);
-    return buf[0..list.len];
+fn sheetLabel(a: Allocator, lang: Language, s: calc.Sheet) []const u8 {
+    const label = if (s.total) |total|
+        texts.print("sheet_total", a, lang, .{ s.lines.len, total.shown(a) catch "" })
+    else
+        texts.print("sheet_no_total", a, lang, .{s.lines.len});
+    const without = s.lines.len - s.counted;
+    return if (without > 0) texts.print("sheet_without", a, lang, .{ label, without }) else label;
 }
 
 /// `vor 12 s`, `vor 3 Min.`, `vor 2 Std.`, `vor 1 Tag`; `12 s ago` in English.
-pub fn ago(c: *ui.Context, lang: Language, since_ms: i64) []const u8 {
+pub fn ago(a: Allocator, lang: Language, since_ms: i64) []const u8 {
     const s = @divTrunc(@max(0, since_ms), std.time.ms_per_s);
     if (s < 5) return texts.of(lang).ago_now;
-    if (s < 60) return texts.print(c, lang, "ago_seconds", .{s});
-    if (s < 3600) return texts.print(c, lang, "ago_minutes", .{@divTrunc(s, 60)});
-    if (s < 86400) return texts.print(c, lang, "ago_hours", .{@divTrunc(s, 3600)});
+    if (s < 60) return texts.print("ago_seconds", a, lang, .{s});
+    if (s < 3600) return texts.print("ago_minutes", a, lang, .{@divTrunc(s, 60)});
+    if (s < 86400) return texts.print("ago_hours", a, lang, .{@divTrunc(s, 3600)});
     if (s < 172800) return texts.of(lang).ago_day;
-    return texts.print(c, lang, "ago_days", .{@divTrunc(s, 86400)});
+    return texts.print("ago_days", a, lang, .{@divTrunc(s, 86400)});
 }
 
-/// The card, the other readings or the copy formats, and the app hits below.
-pub fn body(p: *Palette, c: *ui.Context) !void {
-    if (p.calc.showing_history) return historyBody(p, c);
-    if (p.calc.sheet != null) return sheetBody(p, c);
-    const calculation = p.calc.current orelse return p.hitList(c);
-    const t = texts.of(p.lang);
-
-    {
-        const pad = ui.div(c).wFull().px(10).pt(10).pb(6);
-        defer pad.end();
-        card(p, c, calculation, p.calc.row(p.selected) != null and p.selected == 0);
-    }
-
-    const alts = p.calc.alternatives();
-    if (alts.len > 0) {
-        section(c, alternativesTitle(p.lang, alts));
-        for (alts, 0..) |alt, i| {
-            const symbol = switch (alt.kind) {
-                .share, .before => "%",
-                .other_notation => "=",
-                .binary => "≈",
-            };
-            if (calculatorRow(
-                c,
-                p.selected == i + 1,
-                symbol,
-                try alt.answer.shown(c.alloc()),
-                alternativeSubtitle(c, p.lang, p.numbers, alt),
-            )) {
-                p.selected = i + 1;
-                _ = try copySelected(p, .shown);
-            }
-        }
-    } else if (calculation.answer()) |ans| {
-        if (p.results.len == 0) {
-            section(c, t.copy_as);
-            formatRow(c, ans.text, t.format_shown, "↵");
-            formatRow(c, ans.number, t.format_number, "⌥↵");
-            formatRow(
-                c,
-                c.print("{s} {s} {s}", .{ calculation.task, ans.relation(), ans.text }),
-                t.format_with_task,
-                "⇧↵",
-            );
-        }
-    } else if (calculation.outcome.problem == .no_rates) {
-        const note = ui.div(c).wFull().px(20).pt(8);
-        defer note.end();
-        ui.text(c, t.no_rates_note, .{ .size = 12, .line_height = 18, .color = theme.muted, .wrap = true });
-    }
-
-    if (p.results.len > 0) {
-        section(c, t.apps_section);
-        const hits = ui.div(c).column().wFull().grow().minW(0);
-        defer hits.end();
-        p.hitList(c);
-    }
-}
-
-fn card(p: *Palette, c: *ui.Context, calculation: calc.Calculation, selected: bool) void {
-    const a = c.alloc();
-    var result: []const u8 = undefined;
-    var result_color: ui.Color = theme.text;
-    var result_caption: []const u8 = undefined;
+/// The card of the calculation on screen; null for the history, a sheet and
+/// a query that is no task.
+pub fn cardModel(p: *const Palette, a: Allocator) ?CardModel {
+    const calculation = p.calc.current orelse return null;
+    var m: CardModel = .{
+        .task = calculation.task,
+        .task_caption = taskCaption(a, p.lang, calculation),
+        .result = undefined,
+        .result_caption = undefined,
+        .result_color = theme.text,
+        .result_size = undefined,
+        .has_answer = calculation.outcome == .answer,
+        .stacked = undefined,
+        .selected = p.selected == 0 and p.calc.row(0) != null,
+    };
     switch (calculation.outcome) {
         .answer => |ans| {
-            result = ans.shown(a) catch ans.text;
-            result_caption = resultCaption(p.lang, calculation, ans);
+            m.result = ans.shown(a) catch ans.text;
+            m.result_caption = resultCaption(p.lang, calculation, ans);
         },
         .problem => |problem| {
-            const shown = problemText(c, p.lang, problem);
-            result = shown.text;
-            result_caption = shown.caption;
-            result_color = if (shown.warns) theme.warning else theme.placeholder;
+            const shown = problemText(a, p.lang, problem);
+            m.result = shown.text;
+            m.result_caption = shown.caption;
+            m.result_color = if (shown.warns) theme.warning else theme.placeholder;
         },
     }
-    const ok = calculation.outcome == .answer;
-    const result_chars = core.text.countCodepoints(result);
-    const stacked = result_chars > 16 or core.text.countCodepoints(calculation.task) > 26;
-    const result_size: f32 = if (stacked) 22 else if (result_chars > 10) 24 else 30;
-    const box = ui.div(c).wFull().h(card_height).rounded(10).borderW(1).px(20).control();
-    defer box.end();
-    _ = if (selected)
-        box.bg(theme.selection).border(theme.accent_border)
-    else
-        box.bg(theme.surface).border(theme.border);
-    if (ok and box.clicked()) {
-        p.selected = 0;
-        if (copySelected(p, .shown)) |_| {} else |_| p.beep();
-    }
-    const caption_color = if (selected) theme.muted else theme.placeholder;
-    const task_style: ui.TextStyle = .{
-        .size = if (stacked) 15 else 19,
-        .line_height = if (stacked) 20 else 26,
-        .weight = .medium,
-        .color = if (stacked) theme.muted else theme.text,
-        .truncate = .ellipsis,
-    };
-    const result_style: ui.TextStyle = .{
-        .size = if (ok) result_size else 22,
-        .line_height = result_size * 1.3,
-        .weight = if (ok) .semibold else .medium,
-        .color = result_color,
-        .truncate = .ellipsis,
-    };
-    const caption_style: ui.TextStyle = .{
-        .size = 11,
-        .line_height = 14,
-        .color = theme.placeholder,
-        .truncate = .ellipsis,
-    };
-
-    if (stacked) {
-        _ = box.column().center().gap(4);
-        ui.text(c, calculation.task, task_style);
-        ui.text(c, taskCaption(c, p.lang, calculation), caption_style);
-        ui.div(c).h(6).end();
-        ui.text(c, result, result_style);
-        var cs = caption_style;
-        cs.color = caption_color;
-        ui.text(c, result_caption, cs);
-        return;
-    }
-    _ = box.row().itemsCenter().gap(12);
-    {
-        const half = ui.div(c).column().grow().minW(0).itemsCenter().gap(6);
-        defer half.end();
-        ui.text(c, calculation.task, task_style);
-        ui.text(c, taskCaption(c, p.lang, calculation), caption_style);
-    }
-    {
-        const arrow = ui.div(c).size(30, 30).rounded(15).bg(theme.surface).center();
-        defer arrow.end();
-        ui.text(c, "→", .{ .size = 14, .color = theme.muted });
-    }
-    {
-        const half = ui.div(c).column().grow().minW(0).itemsCenter().gap(4);
-        defer half.end();
-        ui.text(c, result, result_style);
-        var cs = caption_style;
-        cs.color = caption_color;
-        ui.text(c, result_caption, cs);
-    }
+    const result_chars = core.text.countCodepoints(m.result);
+    m.stacked = result_chars > 16 or core.text.countCodepoints(calculation.task) > 26;
+    m.result_size = if (m.stacked) 22 else if (result_chars > 10) 24 else 30;
+    return m;
 }
 
-fn historyBody(p: *Palette, c: *ui.Context) !void {
-    const k = &p.calc;
-    const t = texts.of(p.lang);
-    if (k.history.items.len == 0) {
-        const box = ui.div(c).column().sizeFull().center().gap(4);
-        defer box.end();
-        ui.text(c, t.history_empty, .{ .size = 14, .color = theme.text });
-        ui.text(c, t.history_empty_detail, .{ .size = 12, .color = theme.muted });
-        return;
-    }
-    const list = ui.div(c).column().wFull().grow().scrollY();
-    defer list.end();
-    section(c, t.history_title);
-    const now = p.now();
-    for (k.history.items, 0..) |entry, i| {
-        const subtitle = c.print("{s} · {s}", .{ entry.task, ago(c, p.lang, now - entry.at_ms) });
-        if (calculatorRow(c, p.selected == i, "=", try entry.answer.shown(c.alloc()), subtitle)) {
-            p.selected = i;
-            _ = try copySelected(p, .shown);
-        }
-    }
+pub fn belowCard(p: *const Palette) BelowCard {
+    const calculation = p.calc.current orelse return .nothing;
+    const alts = p.calc.alternatives();
+    if (alts.len > 0) return .{ .alternatives = alts };
+    // The formats are a hint; app hits need the room more.
+    if (calculation.answer()) |ans| return if (p.results.len == 0) .{ .formats = ans } else .nothing;
+    return if (calculation.outcome.problem == .no_rates) .no_rates else .nothing;
 }
 
-fn sheetBody(p: *Palette, c: *ui.Context) !void {
-    const s = p.calc.sheet.?;
-    {
-        const lines_id = c.peekId(null);
-        if (p.selected < s.lines.len) {
-            const top = @as(f32, @floatFromInt(p.selected)) * sheet_row_height;
-            const offset = c.scroll.get(lines_id) orelse 0;
-            const view_h = if (c.rects.get(lines_id)) |r| r.h else 4 * sheet_row_height;
-            if (top < offset) {
-                c.scroll.put(c.gpa, lines_id, top) catch |e| log.warn("Tabelle: Scrollposition verloren: {t}", .{e});
-            } else if (top + sheet_row_height > offset + view_h) {
-                c.scroll.put(c.gpa, lines_id, top + sheet_row_height - view_h) catch |e|
-                    log.warn("Tabelle: Scrollposition verloren: {t}", .{e});
-            }
-        }
-        const lines = ui.div(c).column().wFull().grow().py(6).scrollY();
-        defer lines.end();
-        for (s.lines, 0..) |line, i| {
-            const row = ui.div(c).row().wFull().h(sheet_row_height).px(18).gap(14).itemsCenter().control();
-            defer row.end();
-            const selected = p.selected == i;
-            if (selected) _ = row.bg(theme.selection) else _ = row.hover(theme.surface);
-            if (row.clicked()) {
-                p.selected = i;
-                _ = try copySelected(p, .shown);
-            }
-            {
-                const num = ui.div(c).w(16).row().justifyEnd();
-                defer num.end();
-                ui.text(c, c.print("{d}", .{i + 1}), .{ .size = 11, .color = theme.placeholder });
-            }
-            {
-                const t = ui.div(c).grow().minW(0);
-                defer t.end();
-                ui.text(c, line.text, .{ .size = 13, .color = theme.text, .truncate = .ellipsis });
-            }
-            if (line.answer) |ans| {
-                ui.text(c, try ans.shown(c.alloc()), .{ .size = 13, .weight = .medium, .color = theme.text });
-            } else {
-                ui.text(c, texts.of(p.lang).no_number, .{ .size = 13, .weight = .medium, .color = theme.placeholder });
-            }
-            if (selected) palette.selectionBar(c, 18, 6);
-        }
-    }
-    const total = s.total orelse return;
-    const a = c.alloc();
-    const index = s.lines.len;
-    ui.div(c).wFull().h(1).bg(theme.border).end();
-    const row = ui.div(c).row().wFull().h(sheet_total_height).px(18).gap(12).itemsCenter().control();
-    defer row.end();
-    const selected = p.selected == index;
-    if (selected) _ = row.bg(theme.selection);
-    if (row.clicked()) {
-        p.selected = index;
-        _ = try copySelected(p, .shown);
-    }
-    {
-        const col = ui.div(c).column().grow().minW(0).gap(1);
-        defer col.end();
-        ui.text(c, texts.of(p.lang).total, .{
-            .size = 14.5,
-            .line_height = 18,
-            .weight = .semibold,
-            .color = theme.text,
-        });
-        const shownOf = struct {
-            fn f(al: Allocator, ans: ?calc.Answer) []const u8 {
-                const x = ans orelse return "";
-                return x.shown(al) catch x.text;
-            }
-        }.f;
-        const detail = texts.print(
-            c,
-            p.lang,
-            "sheet_stats",
-            .{ shownOf(a, s.mean), shownOf(a, s.largest), shownOf(a, s.smallest) },
-        );
-        ui.text(c, detail, .{ .size = 11, .line_height = 14, .color = theme.muted, .truncate = .ellipsis });
-    }
-    ui.text(c, try total.shown(a), .{ .size = 22, .line_height = 28, .weight = .semibold, .color = theme.text });
-    if (selected) palette.selectionBar(c, 18, 15);
+/// What `↵`, `⌥↵` and `⇧↵` copy.
+pub fn formatRows(a: Allocator, calculation: calc.Calculation, ans: calc.Answer, lang: Language) [3]FormatRow {
+    const t = texts.of(lang);
+    const with_task = a.print("{s} {s} {s}", .{ calculation.task, ans.relation(), ans.text }) catch ans.text;
+    return .{
+        .{ .value = ans.text, .label = t.format_shown, .key = "↵" },
+        .{ .value = ans.number, .label = t.format_number, .key = "⌥↵" },
+        .{ .value = with_task, .label = t.format_with_task, .key = "⇧↵" },
+    };
 }
 
-fn taskCaption(c: *ui.Context, lang: Language, calculation: calc.Calculation) []const u8 {
+/// The task and how long ago it was calculated.
+pub fn historySubtitle(a: Allocator, lang: Language, entry: Entry, now_ms: i64) []const u8 {
+    return a.print("{s} · {s}", .{ entry.task, ago(a, lang, now_ms - entry.at_ms) }) catch entry.task;
+}
+
+/// Mean, largest and smallest of a sheet's numbers, below its total.
+pub fn sheetStats(a: Allocator, lang: Language, sheet: calc.Sheet) []const u8 {
+    const shownOf = struct {
+        fn f(al: Allocator, ans: ?calc.Answer) []const u8 {
+            const x = ans orelse return "";
+            return x.shown(al) catch x.text;
+        }
+    }.f;
+    return texts.print(
+        "sheet_stats",
+        a,
+        lang,
+        .{ shownOf(a, sheet.mean), shownOf(a, sheet.largest), shownOf(a, sheet.smallest) },
+    );
+}
+
+/// Where the sheet's lines scroll to keep the selected one in view, as
+/// `palette.scrollToShow`; null also for the total, which never scrolls.
+pub fn sheetScroll(p: *const Palette, offset: f32, view_h: f32) ?f32 {
+    const s = p.calc.sheet orelse return null;
+    if (p.selected >= s.lines.len) return null;
+    const top = @as(f32, @floatFromInt(p.selected)) * sheet_row_height;
+    return palette.scrollToShow(top, top + sheet_row_height, offset, view_h);
+}
+
+fn taskCaption(a: Allocator, lang: Language, calculation: calc.Calculation) []const u8 {
     const t = texts.of(lang);
     const skipped = calculation.skipped;
     if (skipped.len > 0) {
         var list: std.ArrayList(u8) = .empty;
-        const a = c.alloc();
         for (skipped, 0..) |word, i| {
             const sep = if (i == 0) "" else if (i == skipped.len - 1) t.list_and else ", ";
             list.appendSlice(a, sep) catch return "";
             texts.append(&list, "quoted", a, lang, .{word}) catch return "";
         }
-        return texts.print(c, lang, "read_as_skipped", .{list.items});
+        return texts.print("read_as_skipped", a, lang, .{list.items});
     }
     if (calculation.ambiguous) |separator| return readingText(t, separator, calculation.reading);
     return t.task;
@@ -644,7 +534,7 @@ fn resultCaption(lang: Language, calculation: calc.Calculation, ans: calc.Answer
 /// Text, caption and whether the warning colour applies. Unfinished tasks
 /// stay calm: nothing is wrong while typing.
 fn problemText(
-    c: *ui.Context,
+    a: Allocator,
     lang: Language,
     problem: calc.Problem,
 ) struct { text: []const u8, caption: []const u8, warns: bool } {
@@ -654,9 +544,9 @@ fn problemText(
             .number => |after| .{
                 .text = "…",
                 .caption = if (after.len == 0) t.missing_number else texts.print(
-                    c,
-                    lang,
                     "missing_number_after",
+                    a,
+                    lang,
                     .{if (std.mem.eql(u8, after, "von")) t.word_of else after},
                 ),
                 .warns = false,
@@ -673,7 +563,8 @@ fn problemText(
     };
 }
 
-fn alternativesTitle(lang: Language, alts: []const calc.Alternative) []const u8 {
+/// The heading above the other readings.
+pub fn alternativesTitle(lang: Language, alts: []const calc.Alternative) []const u8 {
     const t = texts.of(lang);
     var binary = true;
     var other_notation = true;
@@ -686,23 +577,30 @@ fn alternativesTitle(lang: Language, alts: []const calc.Alternative) []const u8 
     return t.also_possible;
 }
 
-fn alternativeSubtitle(c: *ui.Context, lang: Language, numbers: Language, alt: calc.Alternative) []const u8 {
-    const t = texts.of(lang);
-    const task = alt.task;
+/// The sign on the tile of another reading.
+pub fn alternativeSymbol(alt: calc.Alternative) []const u8 {
     return switch (alt.kind) {
-        .share => |surcharge| c.print("{s} · {s}", .{ task, if (surcharge) t.surcharge_only else t.discount_only }),
-        .before => |surcharge| c.print(
-            "{s} · {s}",
-            .{ task, if (surcharge) t.surcharge_included else t.discount_included },
-        ),
-        .other_notation => |o| texts.print(
-            c,
-            lang,
-            "other_notation",
-            .{ task, readingText(t, o.separator, o.reading) },
-        ),
-        .binary => |unit| texts.print(c, lang, "binary", .{ unit, binaryBytes(numbers, unit) }),
+        .share, .before => "%",
+        .other_notation => "=",
+        .binary => "≈",
     };
+}
+
+/// What another reading of the task means.
+pub fn alternativeSubtitle(a: Allocator, lang: Language, numbers: Language, alt: calc.Alternative) []const u8 {
+    const t = texts.of(lang);
+    const meaning = switch (alt.kind) {
+        .share => |surcharge| if (surcharge) t.surcharge_only else t.discount_only,
+        .before => |surcharge| if (surcharge) t.surcharge_included else t.discount_included,
+        .other_notation => |o| return texts.print(
+            "other_notation",
+            a,
+            lang,
+            .{ alt.task, readingText(t, o.separator, o.reading) },
+        ),
+        .binary => |unit| return texts.print("binary", a, lang, .{ unit, binaryBytes(numbers, unit) }),
+    };
+    return a.print("{s} · {s}", .{ alt.task, meaning }) catch meaning;
 }
 
 /// The bytes of one binary unit, thousands grouped in the notation of `numbers`.
@@ -716,24 +614,352 @@ fn binaryBytes(numbers: Language, unit: []const u8) []const u8 {
     return if (numbers == .de) "1.099.511.627.776" else "1,099,511,627,776";
 }
 
-pub fn section(c: *ui.Context, title: []const u8) void {
-    const box = ui.div(c).wFull().px(16).pt(8).pb(2);
-    defer box.end();
-    ui.text(c, title, .{ .size = 11, .color = theme.placeholder });
+const testing = std.testing;
+const TestPalette = palette.TestPalette;
+
+test "the card shows the task, the result and how it was read" {
+    var t: TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
+    const a = t.arena.allocator();
+    try testing.expect(cardModel(p, a) == null);
+    try p.setUserQuery("(1.299 + 89,90) × 3");
+    const m = cardModel(p, a).?;
+    try testing.expectEqualStrings("(1.299 + 89,90) × 3", m.task);
+    try testing.expectEqualStrings("4.166,70", m.result);
+    try testing.expectEqualStrings("Aufgabe", m.task_caption);
+    try testing.expectEqualStrings("Ergebnis", m.result_caption);
+    try testing.expect(m.has_answer and m.selected and !m.stacked);
+    try testing.expectEqual(@as(f32, 30), m.result_size);
+    try testing.expectEqual(theme.text, m.result_color);
+    const rows = formatRows(a, p.calc.current.?, belowCard(p).formats, .de);
+    try testing.expectEqualStrings("4.166,70", rows[0].value);
+    try testing.expectEqualStrings("4166.70", rows[1].value);
+    try testing.expectEqualStrings("(1.299 + 89,90) × 3 = 4.166,70", rows[2].value);
+    try t.expectLabel("Rechner", theme.muted);
+    const de = texts.de;
+    try t.expectHints(&.{ de.hint_copy, de.hint_number, de.hint_with_task, de.hint_close });
+    clickCard(p);
+    try testing.expectEqualStrings("4.166,70", t.fake.nextCopy().?);
 }
 
-fn formatRow(c: *ui.Context, value: []const u8, label: []const u8, key: []const u8) void {
+test "a card without a result says why and copies nothing" {
+    var t: TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
+    const a = t.arena.allocator();
+    try p.setUserQuery("(1.299 + 89,90) ×");
+    const open = cardModel(p, a).?;
+    try testing.expectEqualStrings("…", open.result);
+    try testing.expectEqualStrings("es fehlt eine Zahl nach ×", open.result_caption);
+    try testing.expectEqual(theme.placeholder, open.result_color);
+    try testing.expect(!open.has_answer and !open.selected);
+    try testing.expect(belowCard(p) == .nothing);
+    clickCard(p);
+    try testing.expectEqual(@as(usize, 0), t.fake.take().len);
+    try p.setUserQuery("1 / 0");
+    try testing.expectEqual(theme.warning, cardModel(p, a).?.result_color);
+    try p.setUserQuery("100 € in $");
+    try testing.expect(belowCard(p) == .no_rates);
+}
+
+test "a click copies another reading" {
+    var t: TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
+    const a = t.arena.allocator();
+    try p.setUserQuery("1.299,00 € + 19 %");
+    const alts = belowCard(p).alternatives;
+    try testing.expectEqualStrings("Auch möglich", alternativesTitle(.de, alts));
+    try testing.expectEqualStrings("%", alternativeSymbol(alts[0]));
+    try testing.expect(std.mem.endsWith(u8, alternativeSubtitle(a, .de, .de, alts[0]), " · nur der Aufschlag"));
+    const de = texts.de;
+    try t.expectHints(&.{ de.hint_reading, de.hint_copy, de.hint_number, de.hint_with_task, de.hint_close });
+    clickAlternative(p, 0);
+    try testing.expectEqualStrings("246,81 €", t.fake.nextCopy().?);
+    try testing.expectEqual(@as(usize, 1), p.selected);
+    clickAlternative(p, alts.len);
+    try testing.expect(t.fake.nextCopy() == null);
+}
+
+test "the history names each task and its age, a click copies the result" {
+    var t: TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
+    const a = t.arena.allocator();
+    try p.setUserQuery("12 * 3");
+    try p.closed(0);
+    try p.setUserQuery("=");
+    try testing.expectEqualStrings("Verlauf", headerLabel(p, a).?);
+    try testing.expectEqualStrings(
+        "12 × 3 · vor 2 Min.",
+        historySubtitle(a, .de, p.calc.history.items[0], 2 * std.time.ms_per_min),
+    );
+    try t.expectLabel("1 Rechnung", theme.muted);
+    // No card and no sheet here.
+    clickCard(p);
+    clickSheetLine(p, 0);
+    clickSheetTotal(p);
+    clickHistory(p, 1);
+    try testing.expectEqual(@as(usize, 0), t.fake.take().len);
+    clickHistory(p, 0);
+    try testing.expectEqualStrings("36", t.fake.nextCopy().?);
+}
+
+test "a sheet's lines and its total copy with a click" {
+    var t: TestPalette = undefined;
+    try t.init(&.{});
+    defer t.deinit();
+    const p = &t.palette;
+    const a = t.arena.allocator();
+    try testing.expect(try p.preparePaste("Hotel 30\nTaxi 10\nTrinkgeld") == .block_set);
+    try t.expectLabel("3 Zeilen, Summe 40 · 1 ohne Zahl", theme.muted);
+    try testing.expectEqualStrings("Mittel 20 · größte 30 · kleinste 10", sheetStats(a, .de, p.calc.sheet.?));
+    clickSheetLine(p, 1);
+    try testing.expectEqualStrings("10", t.fake.nextCopy().?);
+    clickSheetLine(p, 2);
+    try testing.expectEqual(@as(usize, 2), p.selected);
+    try testing.expect(t.fake.nextCopy() == null);
+    try testing.expectEqual(@as(?f32, 2 * sheet_row_height), sheetScroll(p, 0, sheet_row_height));
+    try testing.expectEqual(@as(?f32, null), sheetScroll(p, 0, 3 * sheet_row_height));
+    // The total is no line, and a line no total.
+    clickSheetLine(p, 3);
+    try testing.expect(t.fake.nextCopy() == null);
+    clickSheetTotal(p);
+    try testing.expectEqualStrings("40", t.fake.nextCopy().?);
+    try testing.expectEqual(@as(?f32, null), sheetScroll(p, 0, sheet_row_height));
+}
+
+test "an age is rounded down to its largest unit" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const s = std.time.ms_per_s;
+    for ([_]struct { i64, []const u8, []const u8 }{
+        .{ -5, "gerade eben", "just now" },
+        .{ 4 * s, "gerade eben", "just now" },
+        .{ 59 * s, "vor 59 s", "59 s ago" },
+        .{ 60 * s, "vor 1 Min.", "1 min ago" },
+        .{ 7199 * s, "vor 1 Std.", "1 h ago" },
+        .{ 86400 * s, "vor 1 Tag", "1 day ago" },
+        .{ 3 * 86400 * s, "vor 3 Tagen", "3 days ago" },
+    }) |case| {
+        try testing.expectEqualStrings(case[1], ago(arena.allocator(), .de, case[0]));
+        try testing.expectEqualStrings(case[2], ago(arena.allocator(), .en, case[0]));
+    }
+}
+
+// nanoui: the view until AppKit's replaces it. From here to the end
+// everything goes with it.
+
+const ui = @import("nanoui").ui;
+const colors = theme.nanoui_colors;
+const log = std.log.scoped(.calc_view);
+
+/// The card, the other readings or the copy formats, and the app hits below.
+pub fn body(p: *Palette, c: *ui.Context) !void {
+    const a = c.alloc();
+    if (p.calc.showing_history) return historyBody(p, c);
+    if (p.calc.sheet) |s| return sheetBody(p, c, s);
+    const calculation = p.calc.current orelse return palette.hitList(p, c);
+    const t = texts.of(p.lang);
+
+    if (cardModel(p, a)) |m| {
+        const pad = ui.div(c).wFull().px(10).pt(10).pb(6);
+        defer pad.end();
+        card(p, c, m);
+    }
+
+    switch (belowCard(p)) {
+        .nothing => {},
+        .alternatives => |alts| {
+            section(c, alternativesTitle(p.lang, alts));
+            for (alts, 0..) |alt, i| if (calculatorRow(
+                c,
+                p.selected == i + 1,
+                alternativeSymbol(alt),
+                try alt.answer.shown(a),
+                alternativeSubtitle(a, p.lang, p.numbers, alt),
+            )) clickAlternative(p, i);
+        },
+        .formats => |ans| {
+            section(c, t.copy_as);
+            for (formatRows(a, calculation, ans, p.lang)) |row| formatRow(c, row);
+        },
+        .no_rates => {
+            const note = ui.div(c).wFull().px(20).pt(8);
+            defer note.end();
+            ui.text(c, t.no_rates_note, .{ .size = 12, .line_height = 18, .color = colors.muted, .wrap = true });
+        },
+    }
+
+    if (p.results.len > 0) {
+        section(c, t.apps_section);
+        const hits = ui.div(c).column().wFull().grow().minW(0);
+        defer hits.end();
+        palette.hitList(p, c);
+    }
+}
+
+fn card(p: *Palette, c: *ui.Context, m: CardModel) void {
+    const box = ui.div(c).wFull().h(card_height).rounded(10).borderW(1).px(20).control();
+    defer box.end();
+    _ = if (m.selected)
+        box.bg(colors.selection).border(colors.accent_border)
+    else
+        box.bg(colors.surface).border(colors.border);
+    if (m.has_answer and box.clicked()) clickCard(p);
+    const task_style: ui.TextStyle = .{
+        .size = if (m.stacked) 15 else 19,
+        .line_height = if (m.stacked) 20 else 26,
+        .weight = .medium,
+        .color = if (m.stacked) colors.muted else colors.text,
+        .truncate = .ellipsis,
+    };
+    const result_style: ui.TextStyle = .{
+        .size = if (m.has_answer) m.result_size else 22,
+        .line_height = m.result_size * 1.3,
+        .weight = if (m.has_answer) .semibold else .medium,
+        .color = theme.nanouiColor(m.result_color),
+        .truncate = .ellipsis,
+    };
+    const caption_style: ui.TextStyle = .{
+        .size = 11,
+        .line_height = 14,
+        .color = colors.placeholder,
+        .truncate = .ellipsis,
+    };
+    var result_caption_style = caption_style;
+    if (m.selected) result_caption_style.color = colors.muted;
+
+    if (m.stacked) {
+        _ = box.column().center().gap(4);
+        ui.text(c, m.task, task_style);
+        ui.text(c, m.task_caption, caption_style);
+        ui.div(c).h(6).end();
+        ui.text(c, m.result, result_style);
+        ui.text(c, m.result_caption, result_caption_style);
+        return;
+    }
+    _ = box.row().itemsCenter().gap(12);
+    {
+        const half = ui.div(c).column().grow().minW(0).itemsCenter().gap(6);
+        defer half.end();
+        ui.text(c, m.task, task_style);
+        ui.text(c, m.task_caption, caption_style);
+    }
+    {
+        const arrow = ui.div(c).size(30, 30).rounded(15).bg(colors.surface).center();
+        defer arrow.end();
+        ui.text(c, "→", .{ .size = 14, .color = colors.muted });
+    }
+    {
+        const half = ui.div(c).column().grow().minW(0).itemsCenter().gap(4);
+        defer half.end();
+        ui.text(c, m.result, result_style);
+        ui.text(c, m.result_caption, result_caption_style);
+    }
+}
+
+fn historyBody(p: *Palette, c: *ui.Context) !void {
+    const k = &p.calc;
+    const t = texts.of(p.lang);
+    if (k.history.items.len == 0)
+        return palette.emptyState(c, .{ .title = t.history_empty, .detail = t.history_empty_detail });
+    const list = ui.div(c).column().wFull().grow().scrollY();
+    defer list.end();
+    section(c, t.history_title);
+    const now = p.now();
+    for (k.history.items, 0..) |entry, i| if (calculatorRow(
+        c,
+        p.selected == i,
+        "=",
+        try entry.answer.shown(c.alloc()),
+        historySubtitle(c.alloc(), p.lang, entry, now),
+    )) clickHistory(p, i);
+}
+
+fn sheetBody(p: *Palette, c: *ui.Context, s: calc.Sheet) !void {
+    const a = c.alloc();
+    {
+        const lines_id = c.peekId(null);
+        const offset = c.scroll.get(lines_id) orelse 0;
+        const view_h = if (c.rects.get(lines_id)) |r| r.h else 4 * sheet_row_height;
+        if (sheetScroll(p, offset, view_h)) |y| c.scroll.put(c.gpa, lines_id, y) catch |e|
+            log.warn("Tabelle: Scrollposition verloren: {t}", .{e});
+        const lines = ui.div(c).column().wFull().grow().py(6).scrollY();
+        defer lines.end();
+        for (s.lines, 0..) |line, i| {
+            const row = ui.div(c).row().wFull().h(sheet_row_height).px(18).gap(14).itemsCenter().control();
+            defer row.end();
+            const selected = p.selected == i;
+            if (selected) _ = row.bg(colors.selection) else _ = row.hover(colors.surface);
+            if (row.clicked()) clickSheetLine(p, i);
+            {
+                const num = ui.div(c).w(16).row().justifyEnd();
+                defer num.end();
+                ui.text(c, c.print("{d}", .{i + 1}), .{ .size = 11, .color = colors.placeholder });
+            }
+            {
+                const t = ui.div(c).grow().minW(0);
+                defer t.end();
+                ui.text(c, line.text, .{ .size = 13, .color = colors.text, .truncate = .ellipsis });
+            }
+            if (line.answer) |ans| {
+                ui.text(c, try ans.shown(a), .{ .size = 13, .weight = .medium, .color = colors.text });
+            } else {
+                ui.text(c, texts.of(p.lang).no_number, .{ .size = 13, .weight = .medium, .color = colors.placeholder });
+            }
+            if (selected) palette.selectionBar(c, 18, 6);
+        }
+    }
+    const total = s.total orelse return;
+    ui.div(c).wFull().h(1).bg(colors.border).end();
+    const row = ui.div(c).row().wFull().h(sheet_total_height).px(18).gap(12).itemsCenter().control();
+    defer row.end();
+    const selected = p.selected == s.lines.len;
+    if (selected) _ = row.bg(colors.selection);
+    if (row.clicked()) clickSheetTotal(p);
+    {
+        const col = ui.div(c).column().grow().minW(0).gap(1);
+        defer col.end();
+        ui.text(c, texts.of(p.lang).total, .{
+            .size = 14.5,
+            .line_height = 18,
+            .weight = .semibold,
+            .color = colors.text,
+        });
+        ui.text(
+            c,
+            sheetStats(a, p.lang, s),
+            .{ .size = 11, .line_height = 14, .color = colors.muted, .truncate = .ellipsis },
+        );
+    }
+    ui.text(c, try total.shown(a), .{ .size = 22, .line_height = 28, .weight = .semibold, .color = colors.text });
+    if (selected) palette.selectionBar(c, 18, 15);
+}
+
+fn section(c: *ui.Context, title: []const u8) void {
+    const box = ui.div(c).wFull().px(16).pt(8).pb(2);
+    defer box.end();
+    ui.text(c, title, .{ .size = 11, .color = colors.placeholder });
+}
+
+fn formatRow(c: *ui.Context, m: FormatRow) void {
     const row = ui.div(c).row().wFull().h(format_row_height).px(16).gap(12).itemsCenter();
     defer row.end();
     {
         const v = ui.div(c).grow().minW(0);
         defer v.end();
-        ui.text(c, value, .{ .size = 13, .color = theme.text, .truncate = .ellipsis });
+        ui.text(c, m.value, .{ .size = 13, .color = colors.text, .truncate = .ellipsis });
     }
-    ui.text(c, label, .{ .size = 11, .color = theme.placeholder });
+    ui.text(c, m.label, .{ .size = 11, .color = colors.placeholder });
     const k = ui.div(c).w(22).row().justifyEnd();
     defer k.end();
-    ui.text(c, key, .{ .size = 11, .weight = .medium, .color = theme.muted });
+    ui.text(c, m.key, .{ .size = 11, .weight = .medium, .color = colors.muted });
 }
 
 /// A 44 px row like an app hit, with a symbol tile instead of an icon.
@@ -741,19 +967,23 @@ fn formatRow(c: *ui.Context, value: []const u8, label: []const u8, key: []const 
 fn calculatorRow(c: *ui.Context, selected: bool, symbol: []const u8, title: []const u8, subtitle: []const u8) bool {
     const row = ui.div(c).row().wFull().h(theme.row_height).px(16).gap(12).itemsCenter().control();
     defer row.end();
-    if (selected) _ = row.bg(theme.selection) else _ = row.hover(theme.surface);
+    if (selected) _ = row.bg(colors.selection) else _ = row.hover(colors.surface);
     const clicked = row.clicked();
     {
         const tile = ui.div(c).size(theme.row_icon_size, theme.row_icon_size).rounded(7).center();
         defer tile.end();
-        _ = tile.bg(if (selected) theme.selection_overlay else theme.surface);
-        ui.text(c, symbol, .{ .size = 15, .weight = .semibold, .color = if (selected) theme.accent else theme.muted });
+        _ = tile.bg(if (selected) colors.selection_overlay else colors.surface);
+        ui.text(
+            c,
+            symbol,
+            .{ .size = 15, .weight = .semibold, .color = if (selected) colors.accent else colors.muted },
+        );
     }
     {
         const col = ui.div(c).column().grow().minW(0).gap(1);
         defer col.end();
-        ui.text(c, title, .{ .size = 14.5, .line_height = 18, .color = theme.text, .truncate = .ellipsis });
-        ui.text(c, subtitle, .{ .size = 11, .line_height = 14, .color = theme.muted, .truncate = .ellipsis });
+        ui.text(c, title, .{ .size = 14.5, .line_height = 18, .color = colors.text, .truncate = .ellipsis });
+        ui.text(c, subtitle, .{ .size = 11, .line_height = 14, .color = colors.muted, .truncate = .ellipsis });
     }
     if (selected) palette.selectionBar(c, 16, 11);
     return clicked;

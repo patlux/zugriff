@@ -6,8 +6,6 @@
 //! `inline else`, as `std.fmt` needs.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const nanoui = @import("nanoui");
-const ui = nanoui.ui;
 const core = @import("../core.zig");
 const Language = core.Language;
 
@@ -572,10 +570,11 @@ pub fn comptimeOf(comptime lang: Language) Texts {
     };
 }
 
-/// The format string `field` in `lang`, filled with `args`, in the frame's arena.
-pub fn print(c: *ui.Context, lang: Language, comptime field: []const u8, args: anytype) []const u8 {
+/// The format string `field` in `lang`, filled with `args`, in `a`: an
+/// arena, as nobody frees the texts of a view one by one. Empty without memory.
+pub fn print(comptime field: []const u8, a: Allocator, lang: Language, args: anytype) []const u8 {
     return switch (lang) {
-        inline else => |l| c.print(@field(comptime comptimeOf(l), field), args),
+        inline else => |l| a.print(@field(comptime comptimeOf(l), field), args) catch "",
     };
 }
 
@@ -587,9 +586,20 @@ pub fn append(list: *std.ArrayList(u8), comptime field: []const u8, a: Allocator
 }
 
 /// `one` for a count of 1, else the format string `many` with `n`.
-pub fn count(c: *ui.Context, lang: Language, n: usize, comptime one: []const u8, comptime many: []const u8) []const u8 {
+pub fn count(comptime one: []const u8, comptime many: []const u8, a: Allocator, lang: Language, n: usize) []const u8 {
     if (n == 1) return @field(of(lang).*, one);
-    return print(c, lang, many, .{n});
+    return print(many, a, lang, .{n});
+}
+
+test "a text is filled in its language, one and many apart" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("Nichts gefunden für „x“", print("no_hits_detail", a, .de, .{"x"}));
+    try std.testing.expectEqualStrings("Nothing found for “x”", print("no_hits_detail", a, .en, .{"x"}));
+    try std.testing.expectEqualStrings("1 App", count("apps_one", "apps", a, .de, 1));
+    try std.testing.expectEqualStrings("0 apps", count("apps_one", "apps", a, .en, 0));
+    try std.testing.expectEqualStrings("", print("lines", std.testing.failing_allocator, .de, .{3}));
 }
 
 test "both languages fill the same format strings" {
