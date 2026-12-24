@@ -8,12 +8,12 @@
 //! the UI process.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const nanoui = @import("nanoui");
 const build_options = @import("build_options");
 const control = @import("control.zig");
 const messages = @import("messages.zig");
 const sync = @import("sync.zig");
 const agent = @import("agent.zig");
+const App = @import("mac/app.zig").App;
 const Catcher = @import("mac/catcher.zig").Catcher;
 const intelligence = @import("mac/intelligence.zig");
 const priority = @import("mac/priority.zig");
@@ -27,7 +27,7 @@ const catch_timeout_ms = 3000;
 pub const Daemon = struct {
     gpa: Allocator,
     io: std.Io,
-    app: *nanoui.App,
+    app: *App,
     settings: agent.Settings,
     /// This binary, started again as the UI process.
     exe: []const u8,
@@ -55,10 +55,7 @@ pub const Daemon = struct {
         // The hot keys arrive on the main thread, which starts the UI process.
         priority.interactive("Main Thread");
         intelligence.optOut();
-        const app = try nanoui.App.create(
-            init,
-            .{ .name = "Zugriff", .quit_on_last_window_closed = false, .activation = .accessory },
-        );
+        const app: *App = try .create(gpa, .accessory);
         defer app.destroy();
         const d = try gpa.create(Daemon);
         defer gpa.destroy(d);
@@ -80,7 +77,7 @@ pub const Daemon = struct {
         );
         try d.server.?.spawn();
         log.info("Daemon bereit; die Palette startet beim ersten Aufruf", .{});
-        try app.run();
+        app.run();
         log.info("Zugriff beendet", .{});
     }
 
@@ -108,7 +105,7 @@ pub const Daemon = struct {
         d.commands_mutex.lock();
         d.commands.append(d.gpa, c) catch |e| log.warn("Befehl {t} verworfen: {t}", .{ c, e });
         d.commands_mutex.unlock();
-        _ = nanoui.App.onMain(d, drainCommands);
+        App.onMain(d, drainCommands);
     }
 
     fn drainCommands(ctx: ?*anyopaque) callconv(.c) void {
@@ -164,7 +161,7 @@ pub const Daemon = struct {
                 if (!d.spawn(if (c == .toggle) .show else c)) return d.catcher.end();
                 d.catcher.front();
                 d.catch_started_ms = agent.nowMs(d);
-                nanoui.App.after(catch_timeout_ms, d, endStaleCatch);
+                App.after(catch_timeout_ms, d, endStaleCatch);
             },
         }
     }
@@ -174,7 +171,7 @@ pub const Daemon = struct {
     fn typed(ctx: *anyopaque, buf: []u8) []const u8 {
         const d: *Daemon = @ptrCast(@alignCast(ctx));
         const text = d.catcher.take(buf[1 .. buf.len - 1]);
-        _ = nanoui.App.onMain(d, endCatch);
+        App.onMain(d, endCatch);
         log.info("an UI-Prozess übergeben: {d} getippte Bytes", .{text.len});
         buf[0] = '[';
         buf[text.len + 1] = ']';

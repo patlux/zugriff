@@ -14,8 +14,7 @@
 //! skip it, and `Staged.restore` puts the old items back unless something
 //! else wrote to the pasteboard in between. Main thread only.
 const std = @import("std");
-const nanoui = @import("nanoui");
-const objc = nanoui.objc;
+const objc = @import("objc.zig");
 const launch = @import("launch.zig");
 
 /// System Settings, Privacy & Security, Accessibility.

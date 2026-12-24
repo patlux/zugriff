@@ -15,6 +15,8 @@ test {
     _ = @import("control.zig");
     _ = @import("emoji_prefs.zig");
     _ = @import("help_seen.zig");
+    _ = @import("mac/objc.zig");
+    _ = @import("mac/app.zig");
     _ = @import("mac/apps.zig");
     _ = @import("mac/plist.zig");
     _ = @import("mac/icons.zig");

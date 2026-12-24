@@ -9,8 +9,7 @@
 //! asks the file system for those alone and reads nothing when none has
 //! changed, which is the case on almost every show.
 const std = @import("std");
-const nanoui = @import("nanoui");
-const objc = nanoui.objc;
+const objc = @import("objc.zig");
 const core = @import("../core.zig");
 const icons = @import("icons.zig");
 const plist = @import("plist.zig");

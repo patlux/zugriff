@@ -22,17 +22,9 @@
 //! stays as it is, and the palette then loads what it loads today. The text
 //! input itself (accents, input methods) stays untouched.
 const std = @import("std");
-const nanoui = @import("nanoui");
-const objc = nanoui.objc;
+const objc = @import("objc.zig");
 
 const log = std.log.scoped(.zugriff);
-
-const Method = *opaque {};
-extern "c" fn objc_getClass(name: [*:0]const u8) ?objc.Class;
-extern "c" fn object_getClass(obj: objc.Object) objc.Class;
-extern "c" fn class_getInstanceMethod(cls: objc.Class, name: objc.SEL) ?Method;
-extern "c" fn method_getTypeEncoding(m: Method) ?[*:0]const u8;
-extern "c" fn method_setImplementation(m: Method, imp: *const anyopaque) ?*const anyopaque;
 
 /// Where a method lives: on the class object (`+`) or its instances (`-`).
 const Side = enum { class, instance };
@@ -45,7 +37,7 @@ const Hook = struct {
     /// The Objective-C type encoding the method must have (checked on
     /// macOS 27.0.1 and 27.2).
     types: [:0]const u8,
-    imp: *const anyopaque,
+    imp: objc.Imp,
 };
 
 const hooks = [_]Hook{
@@ -94,7 +86,7 @@ const hooks = [_]Hook{
 };
 
 /// Silences the hooks. Call it on the main thread before the first
-/// `NSApplication` exists (before `nanoui.App.create`).
+/// `NSApplication` exists (before `App.create`).
 pub fn optOut() void {
     var replaced: usize = 0;
     for (hooks) |h| {
@@ -105,15 +97,15 @@ pub fn optOut() void {
 
 /// Replaces `h`'s method if it exists with exactly the expected signature.
 fn replace(h: Hook) bool {
-    const cls = objc_getClass(h.class) orelse return false;
+    const cls = objc.optionalClass(h.class) orelse return false;
     const owner = switch (h.side) {
         .instance => cls,
-        .class => object_getClass(@ptrCast(cls)),
+        .class => objc.object_getClass(@ptrCast(cls)),
     };
-    const m = class_getInstanceMethod(owner, objc.sel(h.selector)) orelse return false;
-    const types = method_getTypeEncoding(m) orelse return false;
+    const m = objc.class_getInstanceMethod(owner, objc.selDynamic(h.selector)) orelse return false;
+    const types = objc.method_getTypeEncoding(m) orelse return false;
     if (!std.mem.eql(u8, std.mem.span(types), h.types)) return false;
-    _ = method_setImplementation(m, h.imp);
+    _ = objc.method_setImplementation(m, h.imp);
     return true;
 }
 
@@ -130,8 +122,6 @@ fn noObserver(_: objc.Object, _: objc.SEL, _: ?*anyopaque) callconv(.c) ?objc.Ob
     return null;
 }
 
-extern "c" fn class_addMethod(cls: objc.Class, name: objc.SEL, imp: *const anyopaque, types: [*:0]const u8) objc.BOOL;
-
 fn yes(_: objc.Object, _: objc.SEL) callconv(.c) objc.BOOL {
     return objc.YES;
 }
@@ -147,7 +137,7 @@ test "a method is replaced only where its signature is the expected one" {
         .{ .name = "probeMatching", .imp = &yes, .types = "B16@0:8" },
         .{ .name = "probeOtherTypes", .imp = &yes, .types = "c16@0:8" },
     } });
-    _ = class_addMethod(object_getClass(@ptrCast(cls)), objc.sel("probeClassSide"), &yes, "B16@0:8");
+    _ = objc.class_addMethod(objc.object_getClass(@ptrCast(cls)), objc.sel("probeClassSide"), &yes, "B16@0:8");
 
     const name = "ZugriffIntelligenceProbe";
     try testing.expect(replace(probe(name, "probeMatching", .instance)));

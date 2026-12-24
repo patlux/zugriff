@@ -12,8 +12,7 @@
 //! the bytes are read when a row needs them (`read`), so the app list does
 //! not hold every icon in memory.
 const std = @import("std");
-const nanoui = @import("nanoui");
-const objc = nanoui.objc;
+const objc = @import("objc.zig");
 const core = @import("../core.zig");
 const Icon = core.Icon;
 const Item = core.Item;

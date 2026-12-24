@@ -9,8 +9,7 @@
 //! (`typed` on the control socket), types the text into its query and
 //! presses the keys; then the catcher goes.
 const std = @import("std");
-const nanoui = @import("nanoui");
-const objc = nanoui.objc;
+const objc = @import("objc.zig");
 const sync = @import("../sync.zig");
 
 /// Text that fits one socket line, with room to spare.

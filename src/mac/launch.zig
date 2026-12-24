@@ -4,8 +4,7 @@
 //! takes seconds to start, and the main thread draws the palette meanwhile.
 //! Main thread only.
 const std = @import("std");
-const nanoui = @import("nanoui");
-const objc = nanoui.objc;
+const objc = @import("objc.zig");
 const Action = @import("../core.zig").Action;
 
 const log = std.log.scoped(.launch);

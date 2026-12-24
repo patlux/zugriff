@@ -2,8 +2,7 @@
 //! preferred languages and the decimal separator of the region (System
 //! Settings › General › Language & Region). Reading them is a user-defaults
 //! lookup, cheap enough for the start path.
-const nanoui = @import("nanoui");
-const objc = nanoui.objc;
+const objc = @import("objc.zig");
 const core = @import("../core.zig");
 
 /// The language of the texts and the notation of the numbers.
