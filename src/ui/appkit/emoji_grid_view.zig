@@ -149,6 +149,22 @@ pub const EmojiGrid = struct {
         return rect(card_x, card_top, width - 2 * card_x, h);
     }
 
+    /// Where the card's title and its text are.
+    fn cardTexts(g: *EmojiGrid) struct { Rect, Rect } {
+        const inner = draw_mod.inset(g.cardPlace(), card_padding_x, card_padding_y);
+        var title = inner;
+        title.size.height = card_title_height;
+        var body = inner;
+        body.origin.y += card_title_height + card_gap;
+        body.size.height -= card_title_height + card_gap;
+        return .{ title, body };
+    }
+
+    /// The note that nothing matches.
+    fn emptyLines(g: *const EmojiGrid) body_view.CenteredLines {
+        return .of(&g.owner.style, .regular_15, 6);
+    }
+
     fn answerPlace(g: *EmojiGrid, row: emoji_view.PromptRow) Rect {
         const card = g.cardPlace();
         const i: f64 = @floatFromInt(@backingInt(row));
@@ -163,25 +179,42 @@ pub const EmojiGrid = struct {
         const a = g.owner.scratch();
         const elements: a11y.Elements = .init(g.view);
         if (emoji_view.promptRows(p, a)) |rows| {
+            const t = texts.of(p.lang);
+            const title, const body = g.cardTexts();
+            elements.addText(t.prompt_title, title);
+            elements.addText(t.prompt_body, body);
             for (rows) |m| elements.add(promptLabel(a, m), g.answerPlace(m.row), m.selected);
             return g.accessible.keep(elements);
         }
+        if (k.cells.items.len == 0) g.emptyLines().addTo(elements, emoji_view.emptyStateModel(p, a));
         const current = k.sectionOf(k.selected);
         for (k.sections.items, 0..) |s, i| elements.add(s.section.title(p.lang), tabPlace(i), current == i);
         if (k.cells.items.len > 0) elements.addView(g.cells.scroller.view);
         return g.accessible.keep(elements);
     }
 
-    /// The selected emoji, skin tone or answer in words; null without one.
+    /// The selected emoji, skin tone or answer in words; without one, that
+    /// nothing matches. The first answer comes with the question.
     pub fn selectedLabel(g: *EmojiGrid, a: Allocator) ?[]const u8 {
         const p = g.owner.p;
         if (emoji_view.promptRows(p, a)) |rows| {
-            for (rows) |m| if (m.selected) return promptLabel(a, m);
+            if (rows[0].selected)
+                return body_view.joined(a, &.{ texts.of(p.lang).prompt_title, promptLabel(a, rows[0]) });
+            return promptLabel(a, rows[1]);
         }
-        const cell = p.emoji.selectedCell() orelse return null;
+        const cell = p.emoji.selectedCell() orelse {
+            const m = emoji_view.emptyStateModel(p, a);
+            return body_view.joined(a, &.{ m.title, m.detail });
+        };
         const entry = core.emoji.get(cell.emoji);
         // Assistive apps read an emoji with its skin tone.
         return if (p.emoji.tones) |tone| entry.withTone(tone) else entry.nameIn(p.lang);
+    }
+
+    /// The view that hands out what `selectedLabel` names.
+    pub fn selectionHolder(g: *const EmojiGrid) Object {
+        const k = &g.owner.p.emoji;
+        return if (k.prompt == null and k.cells.items.len > 0) g.cells.view else g.view;
     }
 
     // Drawing.
@@ -192,10 +225,7 @@ pub const EmojiGrid = struct {
         const c: Canvas = .begin(&g.owner.style, g.view);
         c.fill(dirty, .background);
         if (emoji_view.promptRows(p, a)) |rows| return g.drawPrompt(c, &rows);
-        if (p.emoji.cells.items.len == 0) {
-            const all = rect(padding, 0, width - 2 * padding, height);
-            return body_view.drawCentered(c, all, emoji_view.emptyStateModel(p, a), .regular_15, 6);
-        }
+        if (p.emoji.cells.items.len == 0) return g.emptyLines().draw(c, emoji_view.emptyStateModel(p, a));
         if (p.emoji.sections.items.len > 0) g.drawBar(c);
     }
 
@@ -223,14 +253,9 @@ pub const EmojiGrid = struct {
         const card = g.cardPlace();
         c.fillRounded(card, 10, .selection);
         c.strokeRounded(card, 10, .emoji_border);
-        const inner = draw_mod.inset(card, card_padding_x, card_padding_y);
-        var title = inner;
-        title.size.height = card_title_height;
+        const title, const body = g.cardTexts();
         c.text(t.prompt_title, title, .{ .font = .regular_15 });
-        var text = inner;
-        text.origin.y += card_title_height + card_gap;
-        text.size.height -= card_title_height + card_gap;
-        c.wrapped(t.prompt_body, text, .regular_12, .muted);
+        c.wrapped(t.prompt_body, body, .regular_12, .muted);
         for (rows) |m| {
             const hovered = std.meta.eql(g.pointer.over, .{ .answer = m.row });
             c.row(g.answerPlace(m.row), .{
@@ -289,8 +314,10 @@ pub const Cells = struct {
         draw_mod.redraw(g.view);
     }
 
-    /// Other lines are in view and under the pointer.
+    /// Other lines are in view and under the pointer. The cell held down is
+    /// elsewhere now: that press is neither a click nor a long press.
     pub fn scrolled(g: *Cells, pointer: ?Point) void {
+        g.cancelPress();
         g.accessible.drop();
         if (pointer) |at| g.hover(at);
     }
@@ -393,7 +420,9 @@ pub const Cells = struct {
             .section => {},
             .cells => |r| for (r.start..r.end) |i| {
                 const name = core.emoji.get(k.cells.items[i].emoji).nameIn(p.lang);
-                if (emoji_view.cellRect(k, i)) |at| elements.add(name, wide(at), i == k.selected);
+                // With its skin tones open, one of those is selected instead.
+                const selected = i == k.selected and k.tones == null;
+                if (emoji_view.cellRect(k, i)) |at| elements.add(name, wide(at), selected);
             },
             .tones => if (k.selectedCell()) |cell| for (0..Tone.count) |i| {
                 const tone = Tone.fromIndex(i).?;

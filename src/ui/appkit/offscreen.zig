@@ -10,6 +10,7 @@ const objc = @import("../../mac/objc.zig");
 const App = @import("../../mac/app.zig").App;
 const Panel = @import("../../mac/panel.zig").Panel;
 const palette = @import("../palette.zig");
+const a11y = @import("a11y.zig");
 const draw = @import("draw.zig");
 const style = @import("style.zig");
 const palette_view = @import("palette_view.zig");
@@ -141,6 +142,12 @@ pub const Offscreen = struct {
     /// Brings the view to the palette's state and draws it.
     pub fn frame(o: *Offscreen) !Picture {
         o.view.sync();
+        return o.redraw();
+    }
+
+    /// Draws the view again as it is, as AppKit does when the pointer moves
+    /// over a row.
+    pub fn redraw(o: *Offscreen) !Picture {
         o.log.clear();
         const picture: Picture = try .of(o.view);
         return picture;
@@ -176,6 +183,54 @@ pub const Offscreen = struct {
     /// What the field on screen holds.
     pub fn fieldText(o: *const Offscreen) []const u8 {
         return objc.fromNSString(objc.msg(?Object, o.view.header.editor, "string", .{}));
+    }
+
+    // Assistive apps.
+
+    /// A row or a text an assistive app finds.
+    pub const Found = struct {
+        kind: enum { row, text },
+        /// The label of a row, the value of a text.
+        str: []const u8,
+        selected: bool,
+        /// In points from the panel's top left.
+        place: draw.Rect,
+    };
+
+    /// The rows and texts in the panel, as an assistive app comes to them
+    /// from the window down. The list and its strings are in `a`.
+    pub fn accessible(o: *Offscreen, a: Allocator) ![]const Found {
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        var found: std.ArrayList(Found) = .empty;
+        try o.collect(a, &found, o.panel.window);
+        return found.items;
+    }
+
+    fn collect(o: *Offscreen, a: Allocator, found: *std.ArrayList(Found), parent: Object) !void {
+        const children = objc.msg(?Object, parent, "accessibilityChildren", .{}) orelse return;
+        for (0..objc.msg(objc.NSUInteger, children, "count", .{})) |i| {
+            const child = objc.msg(Object, children, "objectAtIndex:", .{i});
+            const role = objc.fromNSString(objc.msg(?Object, child, "accessibilityRole", .{}));
+            const is_row = std.mem.eql(u8, role, "AXButton");
+            if (!is_row and !std.mem.eql(u8, role, "AXStaticText")) {
+                try o.collect(a, found, child);
+                continue;
+            }
+            const str = if (is_row)
+                objc.msg(?Object, child, "accessibilityLabel", .{})
+            else
+                objc.msg(?Object, child, "accessibilityValue", .{});
+            const on_screen = objc.msg(draw.Rect, child, "accessibilityFrame", .{});
+            const in_window = objc.msg(draw.Rect, o.panel.window, "convertRectFromScreen:", .{on_screen});
+            const nowhere: ?Object = null;
+            try found.append(a, .{
+                .kind = if (is_row) .row else .text,
+                .str = try a.dupe(u8, objc.fromNSString(str)),
+                .selected = objc.msg(objc.BOOL, child, "isAccessibilitySelected", .{}),
+                .place = objc.msg(draw.Rect, o.view.root, "convertRect:fromView:", .{ in_window, nowhere }),
+            });
+        }
     }
 
     // Keys.
@@ -285,6 +340,100 @@ pub const Offscreen = struct {
         if (o.view.emoji.cells.timer) |timer| objc.msg(void, timer, "fire", .{});
     }
 };
+
+/// What assistive apps are told of an `Offscreen`. Its panel can be shown
+/// and hidden meanwhile: the window says it is on screen and never gets
+/// there. Nothing is spoken; it all ends here.
+pub const Listener = struct {
+    pub const Said = struct {
+        str: []const u8,
+        /// `NSAccessibilityPriorityLevel`.
+        priority: objc.NSInteger,
+        /// The labels of the selected rows in the view the change was told of.
+        selected: []const []const u8,
+    };
+
+    o: *Offscreen,
+    arena: std.heap.ArenaAllocator,
+    said: std.ArrayList(Said) = .empty,
+    selected: []const []const u8 = &.{},
+    failed: bool = false,
+    on_screen: bool = false,
+
+    var listening: ?*Listener = null;
+
+    /// In place, until `stop`; one at a time.
+    pub fn start(l: *Listener, o: *Offscreen) void {
+        l.* = .{ .o = o, .arena = .init(o.gpa) };
+        const cls = objc.defineClass(.{ .name = "ZugriffPanelAsIfOnScreen", .superclass = "ZugriffPanel", .methods = &.{
+            .{ .name = "isVisible", .imp = &isVisible, .types = "B@:" },
+            .{ .name = "makeKeyAndOrderFront:", .imp = &orderFront, .types = "v@:@" },
+            .{ .name = "orderOut:", .imp = &orderOut, .types = "v@:@" },
+        } });
+        _ = object_setClass(o.panel.window, cls);
+        listening = l;
+        a11y.post = &told;
+    }
+
+    pub fn stop(l: *Listener) void {
+        a11y.post = &objc.postAccessibilityNotification;
+        listening = null;
+        _ = object_setClass(l.o.panel.window, objc.class("ZugriffPanel"));
+        l.arena.deinit();
+        l.* = undefined;
+    }
+
+    /// What was said since the last call.
+    pub fn take(l: *Listener) ![]const Said {
+        if (l.failed) return error.NotUnderstood;
+        return l.said.toOwnedSlice(l.arena.allocator());
+    }
+
+    fn isVisible(_: Object, _: objc.SEL) callconv(.c) objc.BOOL {
+        return if (listening) |l| l.on_screen else false;
+    }
+
+    fn orderFront(_: Object, _: objc.SEL, _: ?Object) callconv(.c) void {
+        if (listening) |l| l.on_screen = true;
+    }
+
+    fn orderOut(_: Object, _: objc.SEL, _: ?Object) callconv(.c) void {
+        if (listening) |l| l.on_screen = false;
+    }
+
+    fn told(element: Object, notification: Object, info: ?Object) void {
+        const l = listening orelse return;
+        l.hear(element, objc.fromNSString(notification), info) catch {
+            l.failed = true;
+        };
+    }
+
+    fn hear(l: *Listener, element: Object, notification: []const u8, info: ?Object) !void {
+        const a = l.arena.allocator();
+        if (std.mem.eql(u8, notification, "AXSelectedChildrenChanged")) {
+            // An app may look at everything at once.
+            _ = try l.o.accessible(a);
+            const rows = objc.msg(?Object, element, "accessibilitySelectedChildren", .{}) orelse return error.NoRows;
+            const labels = try a.alloc([]const u8, objc.msg(objc.NSUInteger, rows, "count", .{}));
+            for (labels, 0..) |*label, i| {
+                const row = objc.msg(Object, rows, "objectAtIndex:", .{i});
+                label.* = try a.dupe(u8, objc.fromNSString(objc.msg(?Object, row, "accessibilityLabel", .{})));
+            }
+            l.selected = labels;
+            return;
+        }
+        const words = objc.msg(?Object, info.?, "objectForKey:", .{objc.nsString("AXAnnouncementKey")});
+        const priority = objc.msg(?Object, info.?, "objectForKey:", .{objc.nsString("AXPriorityKey")}) orelse
+            return error.NoPriority;
+        try l.said.append(a, .{
+            .str = try a.dupe(u8, objc.fromNSString(words)),
+            .priority = objc.msg(objc.NSInteger, priority, "integerValue", .{}),
+            .selected = l.selected,
+        });
+    }
+};
+
+extern "c" fn object_setClass(obj: Object, cls: objc.Class) ?objc.Class;
 
 fn flagsOf(m: Mods) objc.NSUInteger {
     const bits = [_]struct { bool, objc.NSUInteger }{

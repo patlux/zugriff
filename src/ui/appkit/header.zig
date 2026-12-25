@@ -222,10 +222,12 @@ pub const Header = struct {
     }
 
     /// Before the field changes the preview of a pasted block: the block
-    /// goes, and the field is empty. False when there is none.
+    /// goes, the field is empty and the sheet is off the screen. An input
+    /// method that starts to compose reports no text that would do that.
+    /// False when there is none.
     fn dissolveBlock(h: *Header) bool {
         if (!h.owner.p.dissolveBlock()) return false;
-        h.syncField();
+        h.owner.sync();
         return true;
     }
 
@@ -353,6 +355,11 @@ pub const Header = struct {
             _ = h.key(known[1], known[2]);
             return true;
         };
+        // A pasted block goes as a whole, wherever the caret is in its preview.
+        const deletes = selector == objc.sel("deleteBackward:") or
+            selector == objc.sel("deleteForward:") or
+            selector == objc.sel("deleteToBeginningOfLine:");
+        if (deletes and p.block != null) return h.key(.backspace, .{});
         if (selector == objc.sel("deleteBackward:"))
             return p.text().len == 0 and p.block == null and h.key(.backspace, .{});
         if (!p.emoji.active()) return false;
@@ -566,6 +573,9 @@ fn editorCompose(
     const at = if (replaced) at_caret else range;
     const name = "setMarkedText:selectedRange:replacementRange:";
     objc.msgSuper(void, self, objc.class(text_view), name, .{ text, selected, at });
+    // Nothing left to compose: the field has another text than before and
+    // does not report it.
+    if (objc.getZig(Header, self)) |h| if (!h.isComposing()) h.textChanged();
 }
 
 /// ⌘X, ⌥⌫ and other edits of a block's preview drop the block; what they

@@ -8,6 +8,7 @@
 const std = @import("std");
 const objc = @import("../../mac/objc.zig");
 const theme = @import("../theme.zig");
+const a11y = @import("a11y.zig");
 const style_mod = @import("style.zig");
 const Object = objc.Object;
 const StyleCache = style_mod.StyleCache;
@@ -272,7 +273,8 @@ pub const Press = struct {
 /// - for the mouse `hover(t, at)`, null when the pointer left, and
 ///   `press`, `drag` and `release(t, press)`,
 /// - for assistive apps `accessibleChildren(t)`, an `NSArray`, and
-///   `pressAt(t, at)`, a click without a mouse.
+///   `pressAt(t, at)`, a click without a mouse, where something can be
+///   clicked.
 ///
 /// What it does not declare stays as AppKit has it. `more` are further methods.
 pub fn viewClass(comptime T: type, comptime name: [:0]const u8, comptime more: []const objc.MethodSpec) objc.Class {
@@ -319,6 +321,11 @@ pub fn viewClass(comptime T: type, comptime name: [:0]const u8, comptime more: [
             return t.accessibleChildren();
         }
 
+        fn selectedChildren(self: Object, _: objc.SEL) callconv(.c) ?Object {
+            const t = objc.getZig(T, self) orelse return null;
+            return a11y.selectedOf(t.accessibleChildren());
+        }
+
         fn pressAt(self: Object, _: objc.SEL, at: Point) callconv(.c) void {
             if (objc.getZig(T, self)) |t| t.pressAt(at);
         }
@@ -340,12 +347,15 @@ pub fn viewClass(comptime T: type, comptime name: [:0]const u8, comptime more: [
     const accessible = if (@hasDecl(T, "accessibleChildren")) [_]objc.MethodSpec{
         .{ .name = "isAccessibilityElement", .imp = &yes, .types = "B@:" },
         .{ .name = "accessibilityChildren", .imp = &Imp.children, .types = "@@:" },
+        .{ .name = "accessibilitySelectedChildren", .imp = &Imp.selectedChildren, .types = "@@:" },
+    } else [_]objc.MethodSpec{};
+    const pressable = if (@hasDecl(T, "pressAt")) [_]objc.MethodSpec{
         .{ .name = press_at, .imp = &Imp.pressAt, .types = "v@:{CGPoint=dd}" },
     } else [_]objc.MethodSpec{};
     return objc.defineClass(.{
         .name = name,
         .superclass = "NSView",
-        .methods = &(base ++ mouse ++ accessible ++ more[0..more.len].*),
+        .methods = &(base ++ mouse ++ accessible ++ pressable ++ more[0..more.len].*),
     });
 }
 

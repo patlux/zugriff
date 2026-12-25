@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const objc = @import("../../mac/objc.zig");
 const theme = @import("../theme.zig");
 const palette = @import("../palette.zig");
+const texts = @import("../texts.zig");
 const a11y = @import("a11y.zig");
 const draw = @import("draw.zig");
 const style_mod = @import("style.zig");
@@ -39,7 +40,7 @@ pub const PaletteView = struct {
     footer: footer_mod.Footer,
     /// For the strings of one frame's models, see `scratch`.
     arena: std.heap.ArenaAllocator,
-    /// Which selection was spoken last, as a hash of its words.
+    /// What was spoken last (`speakSelection`), as a hash of its words.
     spoken: u64 = 0,
 
     /// Shows `p`, which has to outlive the view.
@@ -101,18 +102,23 @@ pub const PaletteView = struct {
         draw.setHidden(v.body.view, picking);
         if (picking) v.emoji.sync() else v.body.sync();
         v.footer.sync();
-        v.speakSelection();
+        v.speakSelection(false);
     }
 
-    /// Has VoiceOver say the selected row when it is another one.
-    fn speakSelection(v: *PaletteView) void {
+    /// Has VoiceOver say the selected row, or what stands in place of the
+    /// rows, when it is something else than the last time. A hidden panel
+    /// says nothing, which counts as not spoken: the panel asks again once
+    /// it is on screen. That `initial` one waits for the search field, which
+    /// VoiceOver names when it gets the keyboard; later ones do not wait.
+    pub fn speakSelection(v: *PaletteView, initial: bool) void {
         const picking = v.p.screen() == .emoji;
         const a = v.scratch();
         const label = (if (picking) v.emoji.selectedLabel(a) else v.body.selectedLabel(a)) orelse "";
         const hash = std.hash.Wyhash.hash(@intFromBool(picking), label);
         if (hash == v.spoken) return;
-        v.spoken = hash;
-        if (label.len > 0) a11y.announceSelection(if (picking) v.emoji.view else v.body.view, label);
+        const holder = if (picking) v.emoji.selectionHolder() else v.body.selectionHolder();
+        if (label.len == 0 or a11y.announceSelection(holder, label, if (initial) .medium else .high))
+            v.spoken = hash;
     }
 
     /// A key equivalent of the panel (`Header.keyEquivalent`).
@@ -163,7 +169,8 @@ const testing = std.testing;
 const core = @import("../../core.zig");
 const calc_view = @import("../calc_view.zig");
 const emoji_view = @import("../emoji_view.zig");
-const Offscreen = @import("offscreen.zig").Offscreen;
+const offscreen = @import("offscreen.zig");
+const Offscreen = offscreen.Offscreen;
 const TestPalette = palette.TestPalette;
 
 const grid_top = theme.header_height + 1;
@@ -202,6 +209,31 @@ const Fixture = struct {
 
     fn selection(f: *Fixture) objc.NSRange {
         return objc.msg(objc.NSRange, f.o.view.header.editor, "selectedRange", .{});
+    }
+
+    fn moveCaret(f: *Fixture, to: objc.NSUInteger) void {
+        objc.msg(void, f.o.view.header.editor, "setSelectedRange:", .{objc.NSRange{ .location = to }});
+    }
+
+    /// What an input method has composed so far, in place of the selection.
+    fn compose(f: *Fixture, str: []const u8) void {
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        const caret: objc.NSRange = .{ .location = objc.utf16Len(str) };
+        const nowhere: objc.NSRange = .{ .location = std.math.maxInt(objc.NSInteger) };
+        const name = "setMarkedText:selectedRange:replacementRange:";
+        objc.msg(void, f.o.view.header.editor, name, .{ objc.nsString(str), caret, nowhere });
+    }
+
+    fn isComposing(f: *Fixture) bool {
+        return objc.msg(objc.BOOL, f.o.view.header.editor, "hasMarkedText", .{});
+    }
+
+    /// What VoiceOver says now.
+    fn selectedLabel(f: *Fixture) []const u8 {
+        const v = f.o.view;
+        const a = f.t.arena.allocator();
+        return (if (f.t.palette.screen() == .emoji) v.emoji.selectedLabel(a) else v.body.selectedLabel(a)) orelse "";
     }
 
     /// The middle of the cell `i` of the grid without a category bar.
@@ -345,6 +377,71 @@ test "a pasted block goes with the first edit of its preview" {
     try testing.expectEqualStrings("10", calc_view.cardModel(p, f.t.arena.allocator()).?.result);
 }
 
+test "an input method over a pasted block takes its sheet off the screen" {
+    var f: Fixture = undefined;
+    try f.init(&.{ "Arc", "Zed" });
+    defer f.deinit();
+    const p = &f.t.palette;
+    const o = &f.o;
+    f.t.fake.clipboard = "Hotel 3\nTaxi 4";
+    o.chord('v', .{ .cmd = true });
+    try testing.expect(try o.hasText("Hotel 3"));
+    f.compose("´");
+    try testing.expect(p.block == null and p.calc.sheet == null);
+    try testing.expect(f.isComposing());
+    try testing.expectEqualStrings("´", o.fieldText());
+    // Drawn as it is: the lines were the block's memory, and the apps are
+    // back in their place.
+    var picture = try o.redraw();
+    picture.deinit();
+    var body = false;
+    var footer = false;
+    for (o.log.entries.items) |e| {
+        body = body or std.mem.eql(u8, e.str, "Zed");
+        footer = footer or std.mem.eql(u8, e.str, "2 Apps");
+        try testing.expect(std.unicode.utf8ValidateSlice(e.str));
+        for ([_][]const u8{ "Hotel 3", "Taxi 4", "2 Zeilen", "Summe" }) |gone|
+            try testing.expect(!std.mem.eql(u8, e.str, gone));
+    }
+    try testing.expect(body and footer);
+    // Composing nothing after all leaves nothing to copy.
+    f.compose("");
+    try f.expectQuery("");
+    o.key(.enter, .{ .shift = true });
+    try testing.expect(f.t.fake.nextCopy() == null);
+}
+
+test "⌦, ⌫ and ⌘⌫ drop a pasted block wherever the caret is" {
+    var f: Fixture = undefined;
+    try f.init(&.{});
+    defer f.deinit();
+    const p = &f.t.palette;
+    const o = &f.o;
+    f.t.fake.clipboard = "Hotel 3\nTaxi 4";
+    const preview = "Hotel 3 ⏎ Taxi 4";
+    for ([_]struct { palette.Key, palette.Mods }{
+        .{ .delete, .{} },
+        .{ .backspace, .{} },
+        .{ .backspace, .{ .cmd = true } },
+    }) |pressed| for ([_]objc.NSUInteger{ 0, 5, objc.utf16Len(preview) }) |caret| {
+        o.chord('v', .{ .cmd = true });
+        try f.expectQuery(preview);
+        f.moveCaret(caret);
+        o.key(pressed[0], pressed[1]);
+        try f.expectQuery("");
+        try testing.expect(p.block == null and p.calc.sheet == null);
+    };
+    // Any other text is the field's to edit.
+    o.typeText("zed");
+    o.key(.delete, .{});
+    try f.expectQuery("zed");
+    f.moveCaret(0);
+    o.key(.backspace, .{});
+    try f.expectQuery("zed");
+    o.key(.delete, .{});
+    try f.expectQuery("ed");
+}
+
 test "one pasted line goes in at the caret" {
     var f: Fixture = undefined;
     try f.init(&.{});
@@ -406,6 +503,40 @@ test "keys belong to an input method while it composes" {
     try f.expectQuery("你");
     try testing.expect(header.command(objc.sel("cancelOperation:")));
     try testing.expect(f.t.fake.take()[0] == .dismiss);
+}
+
+test "a composition that is given up leaves field and search together" {
+    var f: Fixture = undefined;
+    try f.init(&.{ "Arc", "Zed" });
+    defer f.deinit();
+    const p = &f.t.palette;
+    const o = &f.o;
+    o.typeText("zed");
+    o.chord('a', .{ .cmd = true });
+    f.compose("´");
+    try testing.expectEqualStrings("´", o.fieldText());
+    const shown = p.query.generation;
+    f.compose("");
+    try testing.expect(!f.isComposing());
+    try f.expectQuery("");
+    // The user did that, not the palette: the field keeps what it has.
+    try testing.expectEqual(shown, p.query.generation);
+    try testing.expectEqual(@as(usize, 2), p.resultCount());
+    o.key(.enter, .{});
+    try f.expectLaunched("Arc");
+    // A selected calculation is not what ↵ copies any more.
+    o.typeText("12 * 3");
+    o.chord('a', .{ .cmd = true });
+    f.compose("´");
+    f.compose("");
+    o.key(.enter, .{});
+    try testing.expect(f.t.fake.nextCopy() == null);
+    // Text that stays when composing ends is the query.
+    o.typeText("zed");
+    o.chord('a', .{ .cmd = true });
+    f.compose("´");
+    objc.msg(void, o.view.header.editor, "unmarkText", .{});
+    try f.expectQuery("´");
 }
 
 test "a click opens a row, and only where it began" {
@@ -507,6 +638,28 @@ test "a press that leaves its cell is neither a click nor a long press" {
     try testing.expect(p.emoji.tones == null);
 }
 
+test "a held cell that is scrolled away is not inserted" {
+    var f: Fixture = undefined;
+    try f.init(&.{});
+    defer f.deinit();
+    const p = &f.t.palette;
+    const o = &f.o;
+    try p.showEmoji();
+    o.view.sync();
+    const cells = &o.view.emoji.cells;
+    const first = f.cellAt(0);
+    const y = first.y + emoji_view.category_bar_height + 1;
+    o.mouse(.down, first.x, y, .{});
+    try testing.expect(cells.timer != null and p.emoji.hold != null);
+    objc.msg(void, cells.scroller.clip, "scrollToPoint:", .{draw.Point{ .x = 0, .y = 88 }});
+    try testing.expect(cells.timer == null and p.emoji.hold == null);
+    o.mouse(.up, first.x, y, .{});
+    try testing.expectEqual(@as(usize, 0), f.t.fake.output().len);
+    // The next press is one again.
+    o.click(first.x, y);
+    try testing.expectEqual(@as(usize, 1), f.t.fake.output().len);
+}
+
 test "categories and the permission question take clicks" {
     var f: Fixture = undefined;
     try f.init(&.{});
@@ -557,6 +710,20 @@ test "the lists follow the selection" {
     try testing.expectEqual(@as(f32, 23 + 10 * theme.row_height - view_h), rows.scroller.offset());
     for (0..9) |_| o.key(.up, .{});
     try testing.expectEqual(@as(f32, 0), rows.scroller.offset());
+    // A sheet's lines lie between two spaces and above the total.
+    const lines: [20][2]u8 = @splat("1\n".*);
+    f.t.fake.clipboard = std.mem.sliceAsBytes(&lines);
+    o.chord('v', .{ .cmd = true });
+    const lines_h = view_h - calc_view.sheet_total_height - 1;
+    const space = calc_view.sheet_padding_y;
+    o.key(.up, .{});
+    const end = 20 * calc_view.sheet_row_height + 2 * space;
+    try testing.expectEqual(end - lines_h, rows.scroller.offset());
+    for (0..19) |_| o.key(.up, .{});
+    try testing.expectEqual(@as(f32, 0), rows.scroller.offset());
+    for (0..10) |_| o.key(.down, .{});
+    // The whole row is in view, not all but the space above the first.
+    try testing.expectEqual(space + 11 * calc_view.sheet_row_height - lines_h, rows.scroller.offset());
 }
 
 test "a closed palette keeps a few icons, an unloaded one none" {
@@ -631,4 +798,223 @@ test "assistive apps find the rows, the cells and what is selected" {
     // The field is called what it asks for.
     const label = objc.msg(?objc.Object, v.header.field, "accessibilityLabel", .{});
     try testing.expectEqualStrings(p.placeholder, objc.fromNSString(label));
+}
+
+/// What assistive apps find in the panel, from top to bottom: rows with "- "
+/// before them, the selected one with "> ", and bare texts, each where it is
+/// drawn.
+fn expectFound(f: *Fixture, want: []const []const u8) !void {
+    var picture = try f.o.frame();
+    picture.deinit();
+    const a = f.t.arena.allocator();
+    const found = try f.o.accessible(a);
+    for (found, 0..) |e, i| {
+        if (i == want.len) break;
+        const mark = if (e.kind == .text) "" else if (e.selected) "> " else "- ";
+        try testing.expectEqualStrings(want[i], try a.print("{s}{s}", .{ mark, e.str }));
+        if (e.kind == .row) continue;
+        for (f.o.log.entries.items) |drawn| {
+            if (!std.mem.eql(u8, drawn.str, e.str)) continue;
+            const at = objc.msg(draw.Rect, drawn.view, "convertRect:toView:", .{ drawn.rect, f.o.view.root });
+            if (liesIn(e.place, at)) break;
+        } else {
+            std.debug.print("not drawn there: {s}\n", .{e.str});
+            return error.NotDrawn;
+        }
+    }
+    try testing.expectEqual(want.len, found.len);
+}
+
+/// Whether `place` is as high as the text drawn in `room` and no wider.
+fn liesIn(place: draw.Rect, room: draw.Rect) bool {
+    const off = place.origin.y + place.size.height / 2 - room.origin.y - room.size.height / 2;
+    return @abs(off) < 0.51 and place.size.width > 0 and place.origin.x >= room.origin.x - 0.01 and
+        place.origin.x + place.size.width <= room.origin.x + room.size.width + 0.01;
+}
+
+test "an unfinished calculation is not selected beside the first app" {
+    var f: Fixture = undefined;
+    try f.init(&.{ "12 * 3 Zed", "Zoom" });
+    defer f.deinit();
+    const de = texts.de;
+    const p = &f.t.palette;
+    try p.setQuery("12 *");
+    try testing.expectEqual(@as(usize, 1), p.resultCount());
+    try expectFound(&f, &.{
+        "- 12 *, …, es fehlt eine Zahl nach ×",
+        "> 12 * 3 Zed",
+        "1 Treffer",
+        de.hint_navigate,
+        de.hint_open,
+        de.hint_close,
+    });
+    // With a result the card is the first row, and the app comes after it.
+    try p.setQuery("12 * 3");
+    try expectFound(&f, &.{
+        "> 12 × 3, 36, Ergebnis",
+        "- 12 * 3 Zed",
+        "Rechner",
+        de.hint_copy,
+        de.hint_number,
+        de.hint_with_task,
+        de.hint_close,
+    });
+}
+
+test "assistive apps find the texts that are no rows" {
+    var f: Fixture = undefined;
+    try f.init(&.{});
+    defer f.deinit();
+    const de = texts.de;
+    const p = &f.t.palette;
+    const a = f.t.arena.allocator();
+    const label = Fixture.selectedLabel;
+    p.loading = true;
+    const search = [_][]const u8{ de.hint_navigate, de.hint_open, de.hint_close };
+    try expectFound(&f, &(.{ de.loading_title, de.loading_detail, de.loading_title } ++ search));
+    try testing.expectEqualStrings(try a.print("{s}, {s}", .{ de.loading_title, de.loading_detail }), label(&f));
+    p.loading = false;
+    try p.setQuery("xylofon");
+    try expectFound(&f, &(.{ "Keine Treffer", "Nichts gefunden für „xylofon“", "0 Treffer" } ++ search));
+    try testing.expectEqualStrings("Keine Treffer, Nichts gefunden für „xylofon“", label(&f));
+    try p.setQuery("=");
+    try expectFound(&f, &.{ de.history_empty, de.history_empty_detail, "0 Rechnungen", de.hint_close });
+    try testing.expectEqualStrings(try a.print("{s}, {s}", .{ de.history_empty, de.history_empty_detail }), label(&f));
+    // A calculation without a result is no row to select, but what there is to say.
+    try p.setQuery("1 / 0");
+    const undefined_result = "1 / 0, nicht definiert, Division durch null";
+    try expectFound(&f, &.{ "- " ++ undefined_result, "Rechner", de.hint_close });
+    try testing.expectEqualStrings(undefined_result, label(&f));
+    try p.setQuery("100 € in $");
+    const no_rate = "100 € in $, " ++ de.no_rate ++ ", " ++ de.no_rate_detail;
+    try expectFound(&f, &.{ "- " ++ no_rate, de.no_rates_note, "Rechner", de.hint_close });
+    try testing.expectEqualStrings(no_rate, label(&f));
+    try p.setQuery(":qqqq");
+    try expectFound(&f, &.{ "Kein Emoji für „qqqq“", de.emoji_empty_detail, "0 Emoji", de.hint_close });
+    try testing.expectEqualStrings("Kein Emoji für „qqqq“, " ++ de.emoji_empty_detail, label(&f));
+
+    // The permission question comes with its first answer.
+    p.setInsertSupport(.needs_permission);
+    try p.setQuery("daumen hoch");
+    f.o.key(.enter, .{});
+    const rows = emoji_view.promptRows(p, a).?;
+    const answers = [_][]const u8{
+        try a.print("{s}, {s}", .{ rows[0].title, rows[0].detail }),
+        try a.print("{s}, {s}", .{ rows[1].title, rows[1].detail }),
+    };
+    try expectFound(&f, &.{
+        de.prompt_title,                     de.prompt_body,
+        try a.print("> {s}", .{answers[0]}), try a.print("- {s}", .{answers[1]}),
+        de.emoji_permission_needed,          de.hint_select,
+        de.hint_confirm,                     de.hint_copy_cmd,
+        de.hint_back,
+    });
+    try testing.expectEqualStrings(try a.print("{s}, {s}", .{ de.prompt_title, answers[0] }), label(&f));
+    f.o.key(.down, .{});
+    try testing.expectEqualStrings(answers[1], label(&f));
+    f.o.key(.escape, .{});
+    // The footer names the selected emoji.
+    const found = try f.o.accessible(a);
+    const codes = p.footerModel(a).label.emoji.shortcodes;
+    try testing.expectEqualStrings("Daumen hoch", found[found.len - 6].str);
+    try testing.expectEqualStrings(codes, found[found.len - 5].str);
+}
+
+/// Exactly `want` was said since the last time, of the row that is selected
+/// in the view the change was told of; or of none.
+fn expectSaid(l: *offscreen.Listener, want: []const u8, priority: objc.NSInteger, of_row: bool) !void {
+    const said = try l.take();
+    try testing.expectEqual(@as(usize, 1), said.len);
+    try testing.expectEqualStrings(want, said[0].str);
+    try testing.expectEqual(priority, said[0].priority);
+    try testing.expectEqual(@as(usize, @intFromBool(of_row)), said[0].selected.len);
+    if (of_row) try testing.expect(std.mem.endsWith(u8, want, said[0].selected[0]));
+}
+
+test "the row a show opens with is spoken after the field, later ones at once" {
+    var f: Fixture = undefined;
+    try f.init(&.{ "Arc", "Zed" });
+    defer f.deinit();
+    const o = &f.o;
+    const v = o.view;
+    // Nobody hears a hidden panel, so nothing counts as spoken.
+    v.sync();
+    try testing.expectEqual(@as(u64, 0), v.spoken);
+    var l: offscreen.Listener = undefined;
+    l.start(o);
+    defer l.stop();
+    const medium = 50;
+    const high = 90;
+    o.panel.show();
+    try expectSaid(&l, "Arc", medium, true);
+    v.sync();
+    try testing.expectEqual(@as(usize, 0), (try l.take()).len);
+    o.key(.down, .{});
+    try expectSaid(&l, "Zed", high, true);
+    // Hidden again, and the next show starts over with the same row.
+    o.panel.hide();
+    v.sync();
+    try testing.expectEqual(@as(usize, 0), (try l.take()).len);
+    o.panel.show();
+    try expectSaid(&l, "Zed", medium, true);
+}
+
+test "a changed selection is told of the view that has the row" {
+    var f: Fixture = undefined;
+    try f.init(&.{});
+    defer f.deinit();
+    const p = &f.t.palette;
+    const o = &f.o;
+    try p.setQuery("7 * 6");
+    try p.closed(0);
+    try p.setQuery("");
+    var l: offscreen.Listener = undefined;
+    l.start(o);
+    defer l.stop();
+    const high = 90;
+    o.panel.show();
+    try expectSaid(&l, "Keine Apps gefunden, " ++ texts.de.no_apps_detail, 50, false);
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "1 / 0", "1 / 0, nicht definiert, Division durch null", false },
+        .{ "12 * 3", "12 × 3, 36, Ergebnis", true },
+        .{ "/tmp", "tmp, /tmp", true },
+        .{ ":daumen hoch", "Daumen hoch", true },
+    }) |case| {
+        try p.reset();
+        try p.setQuery(case[0]);
+        o.view.sync();
+        try expectSaid(&l, case[1], high, case[2]);
+    }
+    // The skin tones of that emoji, then the question before it is inserted.
+    o.key(.tab, .{});
+    try expectSaid(&l, "👍", high, true);
+    p.setInsertSupport(.needs_permission);
+    o.key(.enter, .{});
+    const question = (try l.take())[0];
+    try testing.expect(std.mem.startsWith(u8, question.str, texts.de.prompt_title));
+    try testing.expectEqual(@as(usize, 1), question.selected.len);
+    try testing.expect(std.mem.endsWith(u8, question.str, question.selected[0]));
+    try p.reset();
+    try p.setQuery("1.299,00 € + 19 %");
+    o.view.sync();
+    _ = try l.take();
+    o.key(.down, .{});
+    const alternative = (try l.take())[0];
+    try testing.expect(std.mem.startsWith(u8, alternative.str, "246,81 €, "));
+    try testing.expectEqualStrings(alternative.str, alternative.selected[0]);
+    // The history, the help, and a sheet with its total and its lines.
+    try p.setQuery("=");
+    o.view.sync();
+    const entry = (try l.take())[0];
+    try testing.expect(std.mem.startsWith(u8, entry.str, "42, 7 × 6"));
+    try testing.expectEqualStrings(entry.str, entry.selected[0]);
+    try p.setQuery("?");
+    o.view.sync();
+    const topic = (try l.take())[0];
+    try testing.expectEqualStrings(topic.str, topic.selected[0]);
+    f.t.fake.clipboard = "Hotel 30\nTaxi 10";
+    o.chord('v', .{ .cmd = true });
+    try expectSaid(&l, "Summe, 40, Mittel 20 · größte 30 · kleinste 10", high, true);
+    o.key(.up, .{});
+    try expectSaid(&l, "Taxi 10, 10", high, true);
 }

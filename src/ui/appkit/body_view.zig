@@ -40,7 +40,7 @@ const note_top = 8;
 
 /// The sheet's own spacing.
 const sheet_padding_x = 18;
-const sheet_padding_y = 6;
+const sheet_padding_y = calc_view.sheet_padding_y;
 const sheet_number_width = 16;
 const sheet_gap = 14;
 const total_rect = rect(0, height - calc_view.sheet_total_height, width, calc_view.sheet_total_height);
@@ -136,6 +136,23 @@ pub const Body = struct {
         return draw_mod.wrappedHeight(&b.owner.style, note, width - 2 * note_x, .regular_12);
     }
 
+    fn notePlace(b: *Body) Rect {
+        return rect(note_x, card_bottom + note_top, width - 2 * note_x, b.noteHeight());
+    }
+
+    /// What stands in the middle when there is not a single row to show.
+    fn emptyState(b: *const Body, a: Allocator) ?palette.EmptyStateModel {
+        const p = b.owner.p;
+        if (p.screen() == .empty) return p.emptyStateModel(a);
+        if (!p.calc.showing_history or p.calc.history.items.len > 0) return null;
+        const t = texts.of(p.lang);
+        return .{ .title = t.history_empty, .detail = t.history_empty_detail };
+    }
+
+    fn emptyLines(b: *const Body) CenteredLines {
+        return .of(&b.owner.style, .regular_14, 4);
+    }
+
     // The mouse and assistive apps.
 
     pub fn hover(b: *Body, at: ?Point) void {
@@ -208,11 +225,14 @@ pub const Body = struct {
         const elements: a11y.Elements = .init(b.view);
         var buf: [Target.max]Target = undefined;
         for (b.targets(&buf)) |target| elements.add(b.label(a, target), place(target), switch (target) {
-            .card => p.selected == 0,
+            // Without a result it is no row: the first one is an app hit.
+            .card => p.selected == 0 and p.calc.row(0) != null,
             .alternative => |i| p.selected == i + 1,
             .topic => |i| p.selected == i,
             .total => if (p.calc.sheet) |s| p.selected == s.lines.len else false,
         });
+        if (b.emptyState(a)) |m| b.emptyLines().addTo(elements, m);
+        if (calc_view.belowCard(p) == .no_rates) elements.addText(texts.of(p.lang).no_rates_note, b.notePlace());
         if (b.listPlace() != null) elements.addView(b.rows.scroller.view);
         return b.accessible.keep(elements);
     }
@@ -237,7 +257,8 @@ pub const Body = struct {
         }
     }
 
-    /// The selected row in words; null without one.
+    /// The selected row in words. Without one: why there is no result, or
+    /// no row at all.
     pub fn selectedLabel(b: *Body, a: Allocator) ?[]const u8 {
         const p = b.owner.p;
         if (p.help.showing) return b.label(a, .{ .topic = p.selected });
@@ -248,8 +269,26 @@ pub const Body = struct {
             .line => |i| b.rows.label(a, .lines, i),
             .total => b.label(a, .total),
         };
-        const hit = std.math.sub(usize, p.selected, p.hitOffset()) catch return null;
-        return if (hit < p.results.len) b.rows.label(a, .hits, hit) else null;
+        if (b.selectedHit()) |i| return b.rows.label(a, .hits, i);
+        if (b.emptyState(a)) |m| return joined(a, &.{ m.title, m.detail });
+        return if (p.calc.current != null) b.label(a, .card) else null;
+    }
+
+    fn selectedHit(b: *const Body) ?usize {
+        const p = b.owner.p;
+        const i = std.math.sub(usize, p.selected, p.hitOffset()) catch return null;
+        return if (i < p.results.len) i else null;
+    }
+
+    /// The view that hands out what `selectedLabel` names.
+    pub fn selectionHolder(b: *const Body) Object {
+        const p = b.owner.p;
+        if (p.help.showing) return b.view;
+        if (p.calc.row(p.selected)) |r| return switch (r) {
+            .card, .alternative, .total => b.view,
+            .history, .line => b.rows.view,
+        };
+        return if (b.selectedHit() != null) b.rows.view else b.view;
     }
 
     // Drawing.
@@ -259,9 +298,9 @@ pub const Body = struct {
         const a = b.owner.scratch();
         const c: Canvas = .begin(&b.owner.style, b.view);
         c.fill(dirty, .background);
+        if (b.emptyState(a)) |m| return b.emptyLines().draw(c, m);
         switch (p.screen()) {
-            .emoji, .hits => {},
-            .empty => drawEmpty(c, p.emptyStateModel(a)),
+            .emoji, .hits, .empty => {},
             .help => for (0..help_view.topic_count) |i| b.drawTopic(c, i),
             .calculator => b.drawCalculator(c, a),
         }
@@ -291,11 +330,6 @@ pub const Body = struct {
     fn drawCalculator(b: *Body, c: Canvas, a: Allocator) void {
         const p = b.owner.p;
         const t = texts.of(p.lang);
-        if (p.calc.showing_history) {
-            if (p.calc.history.items.len == 0)
-                drawEmpty(c, .{ .title = t.history_empty, .detail = t.history_empty_detail });
-            return;
-        }
         if (p.calc.sheet) |s| return b.drawTotal(c, a, s);
         const calculation = p.calc.current orelse return;
         if (calc_view.cardModel(p, a)) |m| drawCard(c, m);
@@ -313,10 +347,7 @@ pub const Body = struct {
                     top += calc_view.format_row_height;
                 }
             },
-            .no_rates => {
-                const at = rect(note_x, card_bottom + note_top, width - 2 * note_x, b.noteHeight());
-                c.wrapped(t.no_rates_note, at, .regular_12, .muted);
-            },
+            .no_rates => c.wrapped(t.no_rates_note, b.notePlace(), .regular_12, .muted),
         }
         if (p.results.len > 0) drawSection(c, b.appsTop(), t.apps_section);
     }
@@ -644,7 +675,7 @@ fn rowLabel(a: Allocator, m: draw_mod.Row) []const u8 {
 }
 
 /// The parts that are not empty, as one sentence to read out.
-fn joined(a: Allocator, parts: []const []const u8) []const u8 {
+pub fn joined(a: Allocator, parts: []const []const u8) []const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (parts) |part| {
         if (part.len == 0) continue;
@@ -659,20 +690,38 @@ fn drawSection(c: Canvas, y: f64, title: []const u8) void {
     c.text(title, line, .{ .font = .regular_11, .paint = .placeholder });
 }
 
-fn drawEmpty(c: Canvas, m: palette.EmptyStateModel) void {
-    drawCentered(c, rect(padding, 0, width - 2 * padding, height), m, .regular_14, 4);
-}
+/// The two lines in the middle of a body without rows.
+pub const CenteredLines = struct {
+    title: Rect,
+    title_font: style.Font,
+    detail: Rect,
 
-/// Two lines in the middle of `r`, `gap` points apart.
-pub fn drawCentered(c: Canvas, r: Rect, m: palette.EmptyStateModel, title_font: style.Font, gap: f64) void {
-    const title_height = c.style.face(title_font).lineHeight();
-    const detail_height = c.style.face(.regular_12).lineHeight();
-    const top = r.origin.y + (r.size.height - title_height - gap - detail_height) / 2;
-    const title = rect(r.origin.x, top, r.size.width, title_height);
-    c.text(m.title, title, .{ .font = title_font, .alignment = .center });
-    const detail = rect(r.origin.x, top + title_height + gap, r.size.width, detail_height);
-    c.text(m.detail, detail, .{ .font = .regular_12, .paint = .muted, .alignment = .center });
-}
+    const detail_font: style.Font = .regular_12;
+
+    /// `gap` points apart.
+    pub fn of(cache: *const style.StyleCache, title_font: style.Font, gap: f64) CenteredLines {
+        const title_height = cache.face(title_font).lineHeight();
+        const detail_height = cache.face(detail_font).lineHeight();
+        const top = (height - title_height - gap - detail_height) / 2;
+        const w = width - 2 * padding;
+        return .{
+            .title = rect(padding, top, w, title_height),
+            .title_font = title_font,
+            .detail = rect(padding, top + title_height + gap, w, detail_height),
+        };
+    }
+
+    pub fn draw(l: CenteredLines, c: Canvas, m: palette.EmptyStateModel) void {
+        c.text(m.title, l.title, .{ .font = l.title_font, .alignment = .center });
+        c.text(m.detail, l.detail, .{ .font = detail_font, .paint = .muted, .alignment = .center });
+    }
+
+    /// The same for assistive apps.
+    pub fn addTo(l: CenteredLines, elements: a11y.Elements, m: palette.EmptyStateModel) void {
+        elements.addText(m.title, l.title);
+        elements.addText(m.detail, l.detail);
+    }
+};
 
 fn drawFormat(c: Canvas, r: Rect, m: calc_view.FormatRow) void {
     const key_width = 22;

@@ -390,9 +390,9 @@ pub const Palette = struct {
         try p.refresh();
     }
 
-    /// Drops the pasted block with its preview, so nobody edits the preview.
-    /// False when there is none. The rows follow with the text typed next,
-    /// or with `refresh`.
+    /// Drops the pasted block with its preview and its sheet, so nobody
+    /// edits the preview. False when there is none. The rows follow with the
+    /// text typed next, or with `refresh`.
     pub fn dissolveBlock(p: *Palette) bool {
         if (p.block == null) return false;
         p.freeBlock();
@@ -436,7 +436,10 @@ pub const Palette = struct {
     }
 
     fn freeBlock(p: *Palette) void {
-        freeLines(p.gpa, p.block orelse return);
+        const lines = p.block orelse return;
+        // The texts of the sheet's lines are the block's: the sheet goes first.
+        p.calc.clearView();
+        freeLines(p.gpa, lines);
         p.block = null;
     }
 
@@ -950,6 +953,8 @@ test "typing and ⌫ dissolve a block" {
     const shown = p.query.generation;
     try testing.expect(p.dissolveBlock());
     try testing.expect(p.query.generation != shown);
+    // The sheet's lines were the block's, so it is gone before any search.
+    try testing.expect(p.calc.sheet == null);
     try p.setUserQuery("7");
     try testing.expectEqualStrings("7", p.text());
     try testing.expect(p.calc.sheet == null);

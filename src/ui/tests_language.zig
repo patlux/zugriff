@@ -37,11 +37,15 @@ const german_words = [_][]const u8{
 };
 
 /// Fails when a text on screen contains a German word: what the views draw,
-/// and what the search field shows, asks for and is called.
+/// what assistive apps find there, and what the search field shows, asks for
+/// and is called.
 fn expectNoGerman(h: *Harness) !void {
     try h.frame();
     try testing.expect(h.o.log.entries.items.len > 0);
     for (h.o.log.entries.items) |e| try expectEnglish(e.str);
+    const found = try h.o.accessible(h.fake.arena.allocator());
+    try testing.expect(found.len > 0);
+    for (found) |e| try expectEnglish(e.str);
     try expectEnglish(h.o.fieldText());
     const field = h.o.view.header.field;
     const styled = objc.msg(?objc.Object, field, "placeholderAttributedString", .{}) orelse return error.NoPlaceholder;

@@ -129,6 +129,9 @@ pub const Panel = struct {
         if (objc.msg(?Object, p.window, "contentView", .{})) |content|
             objc.msg(void, content, "displayIfNeeded", .{});
         objc.msg(void, objc.class("CATransaction"), "flush", .{});
+        // Nothing is spoken of a hidden panel, so the row it opens with is
+        // left to say. It may have lost the keyboard again by now.
+        if (p.visible) p.view.speakSelection(true);
     }
 
     pub fn hide(p: *Panel) void {
@@ -142,8 +145,10 @@ pub const Panel = struct {
     }
 
     /// Brings a shown panel to the palette's state after a change from
-    /// outside: a new app list, an icon. A show does it by itself.
+    /// outside: a new app list, an icon. A show does it by itself, so a
+    /// hidden panel has nothing to do.
     pub fn redraw(p: *Panel) void {
+        if (!p.visible) return;
         p.view.sync();
     }
 
@@ -416,6 +421,22 @@ test "losing the keyboard hides once, hiding reports nothing" {
     try testing.expectEqual(@as(usize, 1), f.lost);
     f.notify("windowWillClose:");
     try testing.expectEqual(@as(usize, 1), f.closed);
+}
+
+test "a hidden panel leaves changes from outside to the next show" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    defer f.panel.close();
+    const p = &f.t.palette;
+    const header = &f.panel.view.header;
+    f.panel.view.sync();
+    try p.setQuery("zed");
+    f.panel.redraw();
+    try testing.expect(header.shown != p.query.generation);
+    f.panel.visible = true;
+    f.panel.redraw();
+    try testing.expectEqual(p.query.generation, header.shown.?);
 }
 
 /// A reference that does not keep its object alive.

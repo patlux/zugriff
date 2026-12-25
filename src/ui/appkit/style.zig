@@ -4,6 +4,7 @@
 //! Everything is made once and kept (`retain`) until `deinit`, so a frame
 //! makes no colour, no font and no dictionary. Main thread only.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const objc = @import("../../mac/objc.zig");
 const theme = @import("../theme.zig");
@@ -157,11 +158,10 @@ pub const Align = enum {
     /// A new `NSParagraphStyle`.
     fn make(a: Align) Object {
         const style = objc.new("NSMutableParagraphStyle");
-        // `NSTextAlignment`.
         const alignment: objc.NSInteger = switch (a) {
             .left, .wrap => 0,
-            .center => 1,
-            .right => 2,
+            .center => align_center,
+            .right => align_right,
         };
         objc.msg(void, style, "setAlignment:", .{alignment});
         // `NSLineBreakMode`: by truncating the tail, by wrapping words.
@@ -174,6 +174,11 @@ pub const Align = enum {
         return style;
     }
 };
+
+/// `NSTextAlignment`: arm64 has the numbers of iOS, x86_64 has the two the
+/// other way round (`NSText.h`).
+const align_center: objc.NSInteger = if (builtin.cpu.arch == .aarch64) 1 else 2;
+const align_right: objc.NSInteger = if (builtin.cpu.arch == .aarch64) 2 else 1;
 
 pub const wrapped_line_height: objc.CGFloat = 18;
 
@@ -438,6 +443,26 @@ test "attributes are made once and released with the cache" {
     try testing.expectEqual(@as(objc.NSUInteger, 1), retainCount(paragraph));
     objc.release(first);
     objc.release(paragraph);
+}
+
+test "AppKit reads each alignment as it is meant" {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    var s: StyleCache = .init();
+    defer s.deinit();
+    const none = objc.msg(Object, objc.class("NSDictionary"), "dictionary", .{});
+    // RTF names an alignment instead of numbering it.
+    for ([_]Align{ .center, .right }, [_][]const u8{ "\\qc", "\\qr" }) |a, name| {
+        const text = objc.msg(Object, objc.alloc("NSAttributedString"), "initWithString:attributes:", .{
+            objc.nsString("x"), s.attributesOf(.regular_11, .text, a),
+        });
+        defer objc.release(text);
+        const all: objc.NSRange = .{ .length = 1 };
+        const rtf = objc.msg(?Object, text, "RTFFromRange:documentAttributes:", .{ all, none }) orelse
+            return error.NoRtf;
+        const bytes = objc.msg([*]const u8, rtf, "bytes", .{})[0..objc.msg(objc.NSUInteger, rtf, "length", .{})];
+        try testing.expect(std.mem.find(u8, bytes, name) != null);
+    }
 }
 
 test "a line is as high as its font says" {

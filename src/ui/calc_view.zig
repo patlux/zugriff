@@ -33,6 +33,8 @@ const arena_kept_bytes = 64 * 1024;
 pub const card_height: f32 = 140;
 pub const format_row_height: f32 = 32;
 pub const sheet_row_height: f32 = 34;
+/// Above the first line of a sheet and below the last.
+pub const sheet_padding_y: f32 = 6;
 pub const sheet_total_height: f32 = 52;
 
 pub const Format = enum {
@@ -484,11 +486,14 @@ pub fn sheetStats(a: Allocator, lang: Language, sheet: calc.Sheet) []const u8 {
 
 /// Where the sheet's lines scroll to keep the selected one in view, as
 /// `palette.scrollToShow`; null also for the total, which never scrolls.
+/// The first and the last line bring the space around the lines along.
 pub fn sheetScroll(p: *const Palette, offset: f32, view_h: f32) ?f32 {
     const s = p.calc.sheet orelse return null;
     if (p.selected >= s.lines.len) return null;
-    const top = @as(f32, @floatFromInt(p.selected)) * sheet_row_height;
-    return palette.scrollToShow(top, top + sheet_row_height, offset, view_h);
+    const top = sheet_padding_y + @as(f32, @floatFromInt(p.selected)) * sheet_row_height;
+    const above = if (p.selected == 0) sheet_padding_y else 0;
+    const below = if (p.selected + 1 == s.lines.len) sheet_padding_y else 0;
+    return palette.scrollToShow(top - above, top + sheet_row_height + below, offset, view_h);
 }
 
 fn taskCaption(a: Allocator, lang: Language, calculation: calc.Calculation) []const u8 {
@@ -724,8 +729,14 @@ test "a sheet's lines and its total copy with a click" {
     clickSheetLine(p, 2);
     try testing.expectEqual(@as(usize, 2), p.selected);
     try testing.expect(t.fake.nextCopy() == null);
-    try testing.expectEqual(@as(?f32, 2 * sheet_row_height), sheetScroll(p, 0, sheet_row_height));
-    try testing.expectEqual(@as(?f32, null), sheetScroll(p, 0, 3 * sheet_row_height));
+    // The rows begin below a space, and the last one brings the space below it along.
+    const all = 3 * sheet_row_height + 2 * sheet_padding_y;
+    try testing.expectEqual(@as(?f32, null), sheetScroll(p, 0, all));
+    try testing.expectEqual(@as(?f32, all - 2 * sheet_row_height), sheetScroll(p, 0, 2 * sheet_row_height));
+    p.selected = 1;
+    try testing.expectEqual(@as(?f32, sheet_padding_y), sheetScroll(p, 0, 2 * sheet_row_height));
+    p.selected = 0;
+    try testing.expectEqual(@as(?f32, 0), sheetScroll(p, sheet_padding_y, 2 * sheet_row_height));
     // The total is no line, and a line no total.
     clickSheetLine(p, 3);
     try testing.expect(t.fake.nextCopy() == null);

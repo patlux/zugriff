@@ -19,13 +19,22 @@ fn constant(comptime name: [:0]const u8) Object {
 
 extern "c" fn NSAccessibilityFrameInView(view: Object, frame: Rect) Rect;
 
+/// Tells assistive apps about an element; the tests listen here instead.
+pub var post: *const fn (element: Object, notification: Object, user_info: ?Object) void =
+    &objc.postAccessibilityNotification;
+
 /// Says what a view is: a list of rows, called `label`.
 pub fn describeList(view: Object, label: []const u8) void {
     objc.msg(void, view, "setAccessibilityRole:", .{constant("NSAccessibilityListRole")});
     objc.msg(void, view, "setAccessibilityLabel:", .{objc.nsString(label)});
 }
 
-/// The rows a view hands out.
+/// Says what a view is: some texts that belong together.
+pub fn describeGroup(view: Object) void {
+    objc.msg(void, view, "setAccessibilityRole:", .{constant("NSAccessibilityGroupRole")});
+}
+
+/// The rows and texts a view hands out.
 pub const Elements = struct {
     view: Object,
     /// An `NSMutableArray`, autoreleased.
@@ -42,9 +51,24 @@ pub const Elements = struct {
         defer objc.release(element);
         objc.msg(void, element, "setAccessibilityRole:", .{constant("NSAccessibilityButtonRole")});
         objc.msg(void, element, "setAccessibilityLabel:", .{objc.nsString(label)});
+        objc.msg(void, element, "setAccessibilitySelected:", .{selected});
+        e.addAt(element, place);
+    }
+
+    /// A text at `place` that is only there to be read. Its words are its
+    /// value, as those of AppKit's own labels are.
+    pub fn addText(e: Elements, str: []const u8, place: Rect) void {
+        if (str.len == 0) return;
+        const element = objc.new("NSAccessibilityElement");
+        defer objc.release(element);
+        objc.msg(void, element, "setAccessibilityRole:", .{constant("NSAccessibilityStaticTextRole")});
+        objc.msg(void, element, "setAccessibilityValue:", .{objc.nsString(str)});
+        e.addAt(element, place);
+    }
+
+    fn addAt(e: Elements, element: Object, place: Rect) void {
         objc.msg(void, element, "setAccessibilityParent:", .{e.view});
         objc.msg(void, element, "setAccessibilityFrame:", .{NSAccessibilityFrameInView(e.view, place)});
-        objc.msg(void, element, "setAccessibilitySelected:", .{selected});
         e.addView(element);
     }
 
@@ -53,6 +77,17 @@ pub const Elements = struct {
         objc.msg(void, e.list, "addObject:", .{element});
     }
 };
+
+/// Those of `children`, an `NSArray`, that are selected, autoreleased.
+pub fn selectedOf(children: Object) Object {
+    const selected = objc.msg(Object, objc.class("NSMutableArray"), "array", .{});
+    for (0..objc.msg(objc.NSUInteger, children, "count", .{})) |i| {
+        const child = objc.msg(Object, children, "objectAtIndex:", .{i});
+        if (objc.msg(objc.BOOL, child, "isAccessibilitySelected", .{}))
+            objc.msg(void, selected, "addObject:", .{child});
+    }
+    return selected;
+}
 
 /// The elements a view handed out last.
 pub const Kept = struct {
@@ -96,20 +131,32 @@ fn performPress(self: Object, _: objc.SEL) callconv(.c) objc.BOOL {
     return true;
 }
 
-/// Tells assistive apps that `view` has another row selected, and has it
-/// spoken. Only for a view in a window that is on screen.
-pub fn announceSelection(view: Object, label: []const u8) void {
-    const window = objc.msg(?Object, view, "window", .{}) orelse return;
-    if (!objc.msg(objc.BOOL, window, "isVisible", .{})) return;
-    objc.postAccessibilityNotification(view, constant("NSAccessibilitySelectedChildrenChangedNotification"), null);
-    // `NSAccessibilityPriorityHigh`: it replaces the row spoken before.
-    const priority = objc.msg(Object, objc.class("NSNumber"), "numberWithInteger:", .{@as(objc.NSInteger, 90)});
+/// `NSAccessibilityPriorityLevel` of an announcement.
+pub const Priority = enum(objc.NSInteger) {
+    /// Waits for what is being spoken.
+    medium = 50,
+    /// Replaces it.
+    high = 90,
+};
+
+/// Tells assistive apps that `view`, which hands out the rows, has another
+/// one selected, and has `label` spoken. Only for a view in a window that is
+/// on screen: false when it is not, and nobody was told.
+pub fn announceSelection(view: Object, label: []const u8, priority: Priority) bool {
+    const window = objc.msg(?Object, view, "window", .{}) orelse return false;
+    if (!objc.msg(objc.BOOL, window, "isVisible", .{})) return false;
+    // Before anyone is told: they may ask for the rows at once, whose labels
+    // take the memory `label` is in.
+    const spoken = objc.nsString(label);
+    post(view, constant("NSAccessibilitySelectedChildrenChangedNotification"), null);
+    const level = objc.msg(Object, objc.class("NSNumber"), "numberWithInteger:", .{@backingInt(priority)});
     const keys = [_]Object{ constant("NSAccessibilityAnnouncementKey"), constant("NSAccessibilityPriorityKey") };
-    const values = [_]Object{ objc.nsString(label), priority };
+    const values = [_]Object{ spoken, level };
     const info = objc.msg(Object, objc.class("NSDictionary"), "dictionaryWithObjects:forKeys:count:", .{
         @as([*]const Object, &values), @as([*]const Object, &keys), @as(objc.NSUInteger, keys.len),
     });
-    objc.postAccessibilityNotification(window, constant("NSAccessibilityAnnouncementRequestedNotification"), info);
+    post(window, constant("NSAccessibilityAnnouncementRequestedNotification"), info);
+    return true;
 }
 
 const testing = std.testing;
@@ -133,7 +180,29 @@ test "a row names itself, its place and whether it is selected" {
     try testing.expectEqual(@as(f64, 44), objc.msg(Rect, first, "accessibilityFrame", .{}).size.height);
     // Without a window there is nothing to press and nobody to tell.
     try testing.expect(!objc.msg(objc.BOOL, first, "accessibilityPerformPress", .{}));
-    announceSelection(view, "Mail");
+    try testing.expect(!announceSelection(view, "Mail", .high));
+    const selected = selectedOf(rows.list);
+    try testing.expectEqual(@as(objc.NSUInteger, 1), objc.msg(objc.NSUInteger, selected, "count", .{}));
+    try testing.expectEqual(first, objc.msg(Object, selected, "objectAtIndex:", .{@as(objc.NSUInteger, 0)}));
+}
+
+test "a text is read, and is neither a row nor selected" {
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const view = objc.msg(Object, objc.alloc("NSView"), "initWithFrame:", .{draw.rect(0, 0, 100, 100)});
+    defer objc.release(view);
+    const texts: Elements = .init(view);
+    texts.addText("Kein Treffer", draw.rect(0, 10, 100, 18));
+    texts.addText("", draw.rect(0, 30, 100, 18));
+    try testing.expectEqual(@as(objc.NSUInteger, 1), objc.msg(objc.NSUInteger, texts.list, "count", .{}));
+    const text = objc.msg(Object, texts.list, "objectAtIndex:", .{@as(objc.NSUInteger, 0)});
+    const role = objc.fromNSString(objc.msg(?Object, text, "accessibilityRole", .{}));
+    try testing.expectEqualStrings("AXStaticText", role);
+    const value = objc.fromNSString(objc.msg(?Object, text, "accessibilityValue", .{}));
+    try testing.expectEqualStrings("Kein Treffer", value);
+    try testing.expectEqual(view, objc.msg(Object, text, "accessibilityParent", .{}));
+    try testing.expectEqual(@as(f64, 18), objc.msg(Rect, text, "accessibilityFrame", .{}).size.height);
+    try testing.expectEqual(@as(objc.NSUInteger, 0), objc.msg(objc.NSUInteger, selectedOf(texts.list), "count", .{}));
 }
 
 test "a view keeps the rows it handed out until it shows others" {
