@@ -23,6 +23,7 @@ test {
     _ = @import("mac/hotkey.zig");
     _ = @import("mac/launch.zig");
     _ = @import("mac/panel.zig");
+    _ = @import("mac/appkit_panel.zig");
     _ = @import("mac/insert.zig");
     _ = @import("mac/catcher.zig");
     _ = @import("mac/intelligence.zig");
@@ -40,6 +41,15 @@ test {
     _ = @import("ui/tests_help.zig");
     _ = @import("ui/tests_language.zig");
     _ = @import("ui/texts.zig");
+    _ = @import("ui/appkit/style.zig");
+    _ = @import("ui/appkit/draw.zig");
+    _ = @import("ui/appkit/header.zig");
+    _ = @import("ui/appkit/body_view.zig");
+    _ = @import("ui/appkit/emoji_grid_view.zig");
+    _ = @import("ui/appkit/footer.zig");
+    _ = @import("ui/appkit/a11y.zig");
+    _ = @import("ui/appkit/palette_view.zig");
+    _ = @import("ui/appkit/offscreen.zig");
     _ = @import("messages.zig");
     _ = @import("daemon.zig");
     _ = @import("logging.zig");
