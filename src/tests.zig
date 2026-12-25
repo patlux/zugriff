@@ -50,6 +50,10 @@ test {
     _ = @import("ui/appkit/a11y.zig");
     _ = @import("ui/appkit/palette_view.zig");
     _ = @import("ui/appkit/warm_up.zig");
+    _ = @import("ui/appkit/emoji_cache.zig");
+    _ = @import("mac/surface.zig");
+    _ = @import("mac/ahead.zig");
+    _ = @import("mac/locale.zig");
     _ = @import("ui/appkit/offscreen.zig");
     _ = @import("messages.zig");
     _ = @import("agent.zig");

@@ -146,11 +146,20 @@ pub const Offscreen = struct {
     }
 
     /// Draws the view again as it is, as AppKit does when the pointer moves
-    /// over a row.
+    /// over a row; also the parts that look as before.
     pub fn redraw(o: *Offscreen) !Picture {
-        o.log.clear();
+        o.forget();
         const picture: Picture = try .of(o.view);
         return picture;
+    }
+
+    /// Every part draws again when it is asked next, and notes its texts.
+    pub fn forget(o: *Offscreen) void {
+        o.log.clear();
+        o.view.header.picture = null;
+        o.view.body.picture = null;
+        o.view.emoji.picture = null;
+        o.view.footer.picture = null;
     }
 
     // What is on screen.

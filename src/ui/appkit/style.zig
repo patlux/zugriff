@@ -208,6 +208,9 @@ const attribute_font = @extern(*const Object, .{ .name = "NSFontAttributeName" }
 const attribute_color = @extern(*const Object, .{ .name = "NSForegroundColorAttributeName" });
 const attribute_paragraph = @extern(*const Object, .{ .name = "NSParagraphStyleAttributeName" });
 
+const width_places = 256;
+const Width = struct { key: u64 = 0, width: f64 = 0 };
+
 /// Colours, fonts, paragraph styles and the dictionaries made of them.
 pub const StyleCache = struct {
     colors: std.EnumArray(Paint, Object),
@@ -215,6 +218,8 @@ pub const StyleCache = struct {
     paragraphs: std.EnumArray(Align, Object),
     /// Made with the first text that looks so.
     attributes: std.EnumArray(Font, std.EnumArray(Paint, std.EnumArray(Align, ?Object))),
+    /// Texts measured before. Each has one place, which another may take.
+    widths: [width_places]Width = @splat(.{}),
     /// Where the texts drawn are noted down, for tests; see `offscreen.zig`.
     log: ?*TextLog = null,
 
@@ -273,13 +278,27 @@ pub const StyleCache = struct {
         return made;
     }
 
+    /// Draws one line of `str` into AppKit's current context, its baseline
+    /// at the top of `r` and cut to its width.
+    pub fn drawLine(s: *StyleCache, str: []const u8, r: objc.CGRect, f: Font, p: Paint, a: Align) void {
+        // Without options, AppKit takes the origin for the start of the baseline.
+        objc.msg(void, objc.nsString(str), "drawWithRect:options:attributes:context:", .{
+            r, @as(objc.NSInteger, 0), s.attributesOf(f, p, a), @as(?Object, null),
+        });
+    }
+
     /// The width of one line of `str`, rounded up to whole points.
     pub fn textWidth(s: *StyleCache, str: []const u8, f: Font) f64 {
         if (str.len == 0) return 0;
+        const key = std.hash.Wyhash.hash(@backingInt(f), str);
+        const place = &s.widths[key % width_places];
+        if (place.key == key) return place.width;
         const pool = objc.Pool.push();
         defer pool.pop();
         const attributes = s.attributesOf(f, .text, .left);
-        return @ceil(objc.msg(objc.CGSize, objc.nsString(str), "sizeWithAttributes:", .{attributes}).width);
+        const width = @ceil(objc.msg(objc.CGSize, objc.nsString(str), "sizeWithAttributes:", .{attributes}).width);
+        place.* = .{ .key = key, .width = width };
+        return width;
     }
 };
 
@@ -463,6 +482,15 @@ test "AppKit reads each alignment as it is meant" {
         const bytes = objc.msg([*]const u8, rtf, "bytes", .{})[0..objc.msg(objc.NSUInteger, rtf, "length", .{})];
         try testing.expect(std.mem.find(u8, bytes, name) != null);
     }
+}
+
+test "a text is as wide the second time, and in each font its own" {
+    var s: StyleCache = .init();
+    defer s.deinit();
+    const first = s.textWidth("Öffnen", .regular_11);
+    try testing.expect(first > 0 and s.textWidth("Öffnen", .regular_18) > first);
+    try testing.expect(s.textWidth("Öffnen!", .regular_11) > first);
+    try testing.expectEqual(first, s.textWidth("Öffnen", .regular_11));
 }
 
 test "a line is as high as its font says" {

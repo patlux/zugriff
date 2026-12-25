@@ -2,9 +2,9 @@
 //! hits, the calculator with its card, history and sheet, the help and the
 //! empty states.
 //!
-//! Two views: `Body` draws what stays in place, `Rows` the list that
-//! scrolls. Both draw what the palette's models say and hand clicks to
-//! `calc_view`, `help_view` or the palette.
+//! Two views: `Body` with what stays in place, `Rows` with the list that
+//! scrolls. Both draw what the palette's models say, into the picture `Body`
+//! has, and hand clicks to `calc_view`, `help_view` or the palette.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const objc = @import("../../mac/objc.zig");
@@ -60,6 +60,7 @@ pub const Body = struct {
     owner: *PaletteView,
     view: Object,
     rows: Rows,
+    picture: ?u64 = null,
     pointer: draw_mod.Pointer(Target) = .{},
     accessible: a11y.Kept = .{},
 
@@ -92,6 +93,15 @@ pub const Body = struct {
         draw_mod.setHidden(b.rows.scroller.view, list == null);
         if (list) |l| b.rows.sync(l.kind, l.frame);
         b.accessible.drop();
+        b.redraw();
+    }
+
+    pub fn findPointer(b: *Body) void {
+        b.hover(draw_mod.pointerIn(b.view));
+        if (b.listPlace() != null) b.rows.hover(draw_mod.pointerIn(b.rows.view));
+    }
+
+    fn redraw(b: *Body) void {
         draw_mod.redraw(b.view);
     }
 
@@ -99,6 +109,7 @@ pub const Body = struct {
     pub fn closed(b: *Body) void {
         b.pointer = .{};
         b.rows.pointer = .{};
+        b.rows.scroller.hideBar();
     }
 
     /// The list that scrolls and its place; null while everything fits.
@@ -156,7 +167,7 @@ pub const Body = struct {
     // The mouse and assistive apps.
 
     pub fn hover(b: *Body, at: ?Point) void {
-        if (b.pointer.move(if (at) |point| b.targetAt(point) else null)) draw_mod.redraw(b.view);
+        if (b.pointer.move(if (at) |point| b.targetAt(point) else null)) b.redraw();
     }
 
     pub fn press(b: *Body, event: draw_mod.Press) void {
@@ -293,17 +304,16 @@ pub const Body = struct {
 
     // Drawing.
 
-    pub fn draw(b: *Body, dirty: Rect) void {
+    pub fn draw(b: *Body, c: Canvas, _: Rect) void {
         const p = b.owner.p;
         const a = b.owner.scratch();
-        const c: Canvas = .begin(&b.owner.style, b.view);
-        c.fill(dirty, .background);
         if (b.emptyState(a)) |m| return b.emptyLines().draw(c, m);
         switch (p.screen()) {
             .emoji, .hits, .empty => {},
             .help => for (0..help_view.topic_count) |i| b.drawTopic(c, i),
             .calculator => b.drawCalculator(c, a),
         }
+        if (b.listPlace() != null) c.scrolled(b.rows.scroller, &b.rows);
     }
 
     fn state(b: *const Body, target: Target, selected: bool) draw_mod.State {
@@ -427,12 +437,13 @@ pub const Rows = struct {
         };
         r.scroller.place(frame, r.contentHeight(), to orelse offset);
         r.accessible.drop();
-        draw_mod.redraw(r.view);
     }
 
     /// Other rows are in view and under the pointer.
     pub fn scrolled(r: *Rows, pointer: ?Point) void {
         r.accessible.drop();
+        r.scroller.showBar();
+        r.owner.body.redraw();
         if (pointer) |at| r.hover(at);
     }
 
@@ -505,7 +516,7 @@ pub const Rows = struct {
     // The mouse and assistive apps.
 
     pub fn hover(r: *Rows, at: ?Point) void {
-        if (r.pointer.move(if (at) |point| r.rowAt(point) else null)) draw_mod.redraw(r.view);
+        if (r.pointer.move(if (at) |point| r.rowAt(point) else null)) r.owner.body.redraw();
     }
 
     pub fn press(r: *Rows, event: draw_mod.Press) void {
@@ -564,11 +575,11 @@ pub const Rows = struct {
 
     // Drawing.
 
-    pub fn draw(r: *Rows, dirty: Rect) void {
+    /// The rows in `area`, see `Canvas.scrolled`.
+    pub fn draw(r: *Rows, c: Canvas, area: Rect) void {
         const a = r.owner.scratch();
-        const c: Canvas = .begin(&r.owner.style, r.view);
-        const first, const end = r.rowsIn(dirty);
-        if (r.kind == .history and dirty.origin.y < section_height)
+        const first, const end = r.rowsIn(area);
+        if (r.kind == .history and area.origin.y < section_height)
             drawSection(c, 0, texts.of(r.owner.p.lang).history_title);
         for (first..end) |i| switch (r.kind) {
             .hits => c.row(r.place(i), r.hitRow(i)),
@@ -595,7 +606,7 @@ pub const Rows = struct {
                     .fill = .selection_overlay,
                 } },
                 .open_emoji_picker => .{ .emoji = palette.emoji_command_glyph },
-                else => if (r.icon(at)) |image| .{ .icon = image } else .{ .symbol = .{
+                else => if (r.icon(at)) |picture| .{ .icon = picture } else .{ .symbol = .{
                     .glyph = palette.monogramLetter(it.title),
                     .font = .semibold_13,
                     .paint = .text,
@@ -610,7 +621,7 @@ pub const Rows = struct {
 
     /// The picture of the item at `at` in the visible catalog; null while it
     /// has none or its file holds none.
-    fn icon(r: *Rows, at: usize) ?Object {
+    fn icon(r: *Rows, at: usize) ?draw_mod.Icon {
         const p = r.owner.p;
         const path = (p.visibleCatalog().items[at].icon orelse return null).path;
         const icons = &r.owner.icons;
@@ -621,7 +632,7 @@ pub const Rows = struct {
             break :made icons.add(path, png) catch return null;
         };
         return switch (picture) {
-            .image => |image| image,
+            .image => |image| .{ .image = image, .path = path },
             .unreadable => null,
         };
     }

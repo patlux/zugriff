@@ -19,9 +19,11 @@ const emoji_prefs = @import("emoji_prefs.zig");
 const help_seen = @import("help_seen.zig");
 const sync = @import("sync.zig");
 const App = @import("mac/app.zig").App;
+const ahead = @import("mac/ahead.zig");
 const apps = @import("mac/apps.zig");
 const clipboard = @import("mac/clipboard.zig");
 const icons = @import("mac/icons.zig");
+const locale = @import("mac/locale.zig");
 const hotkey = @import("mac/hotkey.zig");
 const insert = @import("mac/insert.zig");
 const launch = @import("mac/launch.zig");
@@ -35,9 +37,9 @@ const InsertSupport = ui_palette.InsertSupport;
 const log = std.log.scoped(.zugriff);
 
 pub const Settings = struct {
-    /// The palette's texts and emoji names, and the calculator's notation;
-    /// `main` sets it from `--language` or from macOS.
-    locale: core.Locale = .both(.en),
+    /// The palette's texts and emoji names, and the calculator's notation,
+    /// from `--language`; null: as macOS has them.
+    locale: ?core.Locale = null,
     /// `--language`, which the daemon hands on to the UI process.
     chosen_language: ?core.Language = null,
     palette: []const u8 = "cmd+space",
@@ -152,11 +154,17 @@ pub const Agent = struct {
         const socket = settings.socket orelse try control.socketPath(init.arena.allocator(), home);
         if (control.isRunning(io, socket)) {
             _ = control.request(init.arena.allocator(), io, socket, "show") catch |e| log.warn("show: {t}", .{e});
-            std.debug.print("{s}", .{messages.of(settings.locale.language).already_running});
+            const lang = (settings.locale orelse locale.current()).language;
+            std.debug.print("{s}", .{messages.of(lang).already_running});
             return;
         }
 
-        // Before the threads start: they keep the default class.
+        // Both are done before the app is made.
+        var reading: locale.Reading = .{};
+        defer reading.finish();
+        if (settings.locale == null) reading.start();
+        ahead.load();
+        // The other threads keep the default class.
         priority.interactive("Main Thread");
         intelligence.optOut();
         const app: *App = try .create(gpa, .accessory);
@@ -171,7 +179,7 @@ pub const Agent = struct {
             gpa,
             io,
             home,
-            settings.locale,
+            settings.locale orelse reading.wait(),
             .{ .ctx = agent, .emit = emitted, .clipboard = readClipboard, .now_ms = nowMs, .beep = beep },
         );
         defer agent.palette.deinit();
@@ -423,7 +431,7 @@ pub const Agent = struct {
 
     fn status(ctx: *anyopaque, buf: []u8) []const u8 {
         const a: *Agent = @ptrCast(@alignCast(ctx));
-        const lang = a.settings.locale.language;
+        const lang = a.palette.lang;
         const m = messages.of(lang);
         return messages.bufPrint(buf, lang, "status", .{
             build_options.version,

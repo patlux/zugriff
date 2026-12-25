@@ -13,6 +13,8 @@ const control = @import("control.zig");
 const messages = @import("messages.zig");
 const sync = @import("sync.zig");
 const agent = @import("agent.zig");
+const core = @import("core.zig");
+const locale = @import("mac/locale.zig");
 const App = @import("mac/app.zig").App;
 const Catcher = @import("mac/catcher.zig").Catcher;
 const intelligence = @import("mac/intelligence.zig");
@@ -29,6 +31,7 @@ pub const Daemon = struct {
     io: std.Io,
     app: *App,
     settings: agent.Settings,
+    lang: core.Language,
     /// This binary, started again as the UI process.
     exe: []const u8,
     /// The UI process's private socket, next to the public one.
@@ -44,9 +47,10 @@ pub const Daemon = struct {
     pub fn run(gpa: Allocator, io: std.Io, home: ?[]const u8, init: std.process.Init, settings: agent.Settings) !void {
         const arena = init.arena.allocator();
         const socket = try control.socketPath(arena, home);
+        const lang = (settings.locale orelse locale.current()).language;
         if (control.isRunning(io, socket)) {
             _ = control.request(arena, io, socket, "show") catch |e| log.warn("show: {t}", .{e});
-            std.debug.print("{s}", .{messages.of(settings.locale.language).already_running});
+            std.debug.print("{s}", .{messages.of(lang).already_running});
             return;
         }
         var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -64,6 +68,7 @@ pub const Daemon = struct {
             .io = io,
             .app = app,
             .settings = settings,
+            .lang = lang,
             .exe = try arena.dupe(u8, exe_buf[0..exe_len]),
             .ui_socket = try uiSocketPath(arena, socket),
         };
@@ -125,7 +130,7 @@ pub const Daemon = struct {
         const d: *Daemon = @ptrCast(@alignCast(ctx));
         var answer_buf: [512]u8 = undefined;
         var fba: std.heap.FixedBufferAllocator = .init(&answer_buf);
-        const lang = d.settings.locale.language;
+        const lang = d.lang;
         const ui = control.request(fba.allocator(), d.io, d.ui_socket, "status") catch messages.of(lang).ui_not_loaded;
         return messages.bufPrint(buf, lang, "daemon_status", .{
             build_options.version,

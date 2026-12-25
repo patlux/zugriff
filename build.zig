@@ -66,7 +66,8 @@ pub fn build(b: *std.Build) void {
 /// check, and the Objective-C runtime (`mac/objc.zig`).
 fn linkFrameworks(m: *std.Build.Module) void {
     for ([_][]const u8{
-        "AppKit", "Foundation", "QuartzCore", "CoreGraphics", "CoreFoundation", "Carbon", "ApplicationServices",
+        "AppKit",         "Foundation", "QuartzCore", "CoreGraphics", "CoreText",
+        "CoreFoundation", "IOSurface",  "Metal",      "Carbon",       "ApplicationServices",
     }) |framework| m.linkFramework(framework, .{});
     m.linkSystemLibrary("objc", .{});
 }

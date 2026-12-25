@@ -21,6 +21,7 @@ const log = std.log.scoped(.zugriff);
 /// Logical size of the palette.
 pub const width: f64 = palette_view.width;
 pub const height: f64 = palette_view.height;
+const title = "Zugriff";
 /// Corner radius of the panel.
 pub const corner_radius: f64 = 12;
 
@@ -64,6 +65,7 @@ pub const Panel = struct {
     /// Shown and not hidden since. AppKit's `isVisible` still says yes while
     /// the panel is being ordered out.
     visible: bool = false,
+    has_title: bool = false,
 
     /// Makes the panel, hidden, for `p`, which has to outlive it. Main thread.
     pub fn create(gpa: Allocator, p: *Palette, listener: Listener) Allocator.Error!*Panel {
@@ -117,6 +119,16 @@ pub const Panel = struct {
         const pool = objc.Pool.push();
         defer pool.pop();
         p.view.header.show();
+        p.setTitle();
+    }
+
+    /// The name other apps see in the list of windows. AppKit loads Core
+    /// Spotlight for the first title of a process (2 to 4 ms), which no show
+    /// waits for.
+    fn setTitle(p: *Panel) void {
+        if (p.has_title) return;
+        p.has_title = true;
+        objc.msg(void, p.window, "setTitle:", .{objc.nsString(title)});
     }
 
     /// Does the piece `step` of what drawing for the first time costs, see
@@ -141,12 +153,14 @@ pub const Panel = struct {
         p.visible = true;
         objc.msg(void, p.window, "makeKeyAndOrderFront:", .{no_object});
         p.view.header.show();
+        p.view.findPointer();
         if (objc.msg(?Object, p.window, "contentView", .{})) |content|
             objc.msg(void, content, "displayIfNeeded", .{});
         objc.msg(void, objc.class("CATransaction"), "flush", .{});
         // Nothing is spoken of a hidden panel, so the row it opens with is
         // left to say. It may have lost the keyboard again by now.
         if (p.visible) p.view.speakSelection(true);
+        p.setTitle();
     }
 
     pub fn hide(p: *Panel) void {
@@ -155,8 +169,9 @@ pub const Panel = struct {
         defer pool.pop();
         // First: ordering out takes the keyboard away, which would hide again.
         p.visible = false;
-        objc.msg(void, p.window, "orderOut:", .{no_object});
+        // The pointer leaves a view that has let go of it: nothing to draw.
         p.view.onClosed();
+        objc.msg(void, p.window, "orderOut:", .{no_object});
     }
 
     /// Brings a shown panel to the palette's state after a change from
@@ -189,10 +204,12 @@ fn makeWindow() Object {
     const rect: objc.CGRect = .{ .size = .{ .width = width, .height = height } };
     const raw = objc.msg(Object, cls, "alloc", .{});
     const window = objc.msg(Object, raw, "initWithContentRect:styleMask:backing:defer:", .{
-        rect, style_nonactivating, backing_buffered, objc.YES,
+        // Not deferred: the first show would make the window server's part.
+        rect, style_nonactivating, backing_buffered, objc.NO,
     });
     objc.msg(void, window, "setReleasedWhenClosed:", .{objc.NO});
-    objc.msg(void, window, "setTitle:", .{objc.nsString("Zugriff")});
+    // The title for assistive apps; the window's own comes later (`setTitle`).
+    objc.msg(void, window, "setAccessibilityTitle:", .{objc.nsString(title)});
 
     // AppKit caches the WindowServer's "prevents activation" tag when the
     // window is made; refresh it, or a show still activates the app and the

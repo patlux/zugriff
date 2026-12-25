@@ -48,8 +48,7 @@ fn expectNoGerman(h: *Harness) !void {
     for (found) |e| try expectEnglish(e.str);
     try expectEnglish(h.o.fieldText());
     const field = h.o.view.header.field;
-    const styled = objc.msg(?objc.Object, field, "placeholderAttributedString", .{}) orelse return error.NoPlaceholder;
-    const placeholder = objc.fromNSString(objc.msg(?objc.Object, styled, "string", .{}));
+    const placeholder = objc.fromNSString(objc.msg(?objc.Object, field, "accessibilityPlaceholderValue", .{}));
     try testing.expectEqualStrings(h.palette.placeholder, placeholder);
     try expectEnglish(placeholder);
     try expectEnglish(objc.fromNSString(objc.msg(?objc.Object, field, "accessibilityLabel", .{})));

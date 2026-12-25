@@ -37,9 +37,8 @@ pub fn main(init: std.process.Init) !void {
             language_error = error.MissingValue;
         } else if (Language.parse(all_args[i])) |l| chosen = l else language_error = error.InvalidLanguage;
     }
-    const loc: core.Locale = if (chosen) |l| .both(l) else locale.current();
-    const lang = loc.language;
-    if (language_error) |e| optionError(lang, e);
+    if (language_error) |e| optionError(chosen, e);
+    const chosen_locale: ?core.Locale = if (chosen) |l| .both(l) else null;
 
     var out_buf: [4096]u8 = undefined;
     var out_writer = std.Io.File.stdout().writer(io, &out_buf);
@@ -49,8 +48,8 @@ pub fn main(init: std.process.Init) !void {
     const command = if (args.items.len > 0) args.items[0] else "run";
     const rest = if (args.items.len > 0) args.items[1..] else args.items;
     if (std.mem.eql(u8, command, "run")) {
-        var settings = parseRun(rest) catch |e| optionError(lang, e);
-        settings.locale = loc;
+        var settings = parseRun(rest) catch |e| optionError(chosen, e);
+        settings.locale = chosen_locale;
         settings.chosen_language = chosen;
         const resident = residentInit(init);
         if (settings.unload_mode == .process) {
@@ -63,11 +62,13 @@ pub fn main(init: std.process.Init) !void {
     // Internal: the UI process `--unload-mode process` starts (`daemon.zig`).
     if (std.mem.eql(u8, command, "ui")) {
         logging.setRole("ui");
-        var settings = parseUi(rest) catch |e| optionError(lang, e);
-        settings.locale = loc;
+        var settings = parseUi(rest) catch |e| optionError(chosen, e);
+        settings.locale = chosen_locale;
         const resident = residentInit(init);
         return agent.Agent.run(resident.gpa, io, home, resident, settings);
     }
+    const loc = chosen_locale orelse locale.current();
+    const lang = loc.language;
     if (control.Command.parse(command) != null or std.mem.eql(u8, command, "status")) {
         const socket = try control.socketPath(arena, home);
         const answer = control.request(arena, io, socket, command) catch |e| {
@@ -95,8 +96,8 @@ pub fn main(init: std.process.Init) !void {
 
 const OptionError = error{ MissingValue, UnknownOption, InvalidValue, ProcessNeedsTime, InvalidLanguage };
 
-fn optionError(lang: Language, e: OptionError) noreturn {
-    const m = messages.of(lang);
+fn optionError(chosen: ?Language, e: OptionError) noreturn {
+    const m = messages.of(chosen orelse locale.current().language);
     std.debug.print("zugriff: {s}\n", .{switch (e) {
         error.MissingValue => m.option_missing_value,
         error.UnknownOption => m.option_unknown,

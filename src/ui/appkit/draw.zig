@@ -10,7 +10,12 @@ const objc = @import("../../mac/objc.zig");
 const theme = @import("../theme.zig");
 const a11y = @import("a11y.zig");
 const style_mod = @import("style.zig");
+const bitmap_mod = @import("../../mac/bitmap.zig");
+const surface_mod = @import("../../mac/surface.zig");
+const Surface = surface_mod.Surface;
 const Object = objc.Object;
+const EmojiCache = @import("emoji_cache.zig").EmojiCache;
+const PaletteView = @import("palette_view.zig").PaletteView;
 const StyleCache = style_mod.StyleCache;
 const Font = style_mod.Font;
 const Paint = style_mod.Paint;
@@ -33,11 +38,16 @@ pub fn inset(r: Rect, dx: f64, dy: f64) Rect {
     return rect(r.origin.x + dx, r.origin.y + dy, r.size.width - 2 * dx, r.size.height - 2 * dy);
 }
 
-/// `NSCompositingOperationSourceOver`.
+/// `NSCompositingOperation`: in place of what is there, and over it.
+const copy: objc.NSUInteger = 1;
 const source_over: objc.NSUInteger = 2;
 extern "c" fn NSRectFillUsingOperation(r: Rect, operation: objc.NSUInteger) void;
 extern "c" fn NSIntersectionRect(a: Rect, b: Rect) Rect;
 extern "c" fn CGContextConvertSizeToDeviceSpace(context: Object, size: objc.CGSize) objc.CGSize;
+extern "c" fn CGContextSaveGState(context: Object) void;
+extern "c" fn CGContextRestoreGState(context: Object) void;
+extern "c" fn CGContextClipToRect(context: Object, r: Rect) void;
+extern "c" fn CGContextTranslateCTM(context: Object, x: objc.CGFloat, y: objc.CGFloat) void;
 
 /// The space around a row's content, and between its parts.
 pub const row_padding = 16;
@@ -55,9 +65,11 @@ pub const State = enum { plain, hovered, selected };
 pub const Tile = union(enum) {
     symbol: struct { glyph: []const u8, font: Font, paint: Paint, fill: Paint = .surface },
     emoji: []const u8,
-    /// An `NSImage`.
-    icon: Object,
+    icon: Icon,
 };
+
+/// An `NSImage`, and the file it comes from.
+pub const Icon = struct { image: Object, path: []const u8 };
 
 /// A row with a tile and two lines of text.
 pub const Row = struct {
@@ -76,33 +88,96 @@ pub const TextOptions = struct {
     alignment: Align = .left,
 };
 
-/// The graphics context AppKit set up for `view`, and what to draw with.
+/// Everything a view draws, as a number.
+pub const Digest = std.hash.Wyhash;
+
+/// Where a view draws and what with: AppKit's current graphics context, or
+/// nothing but a digest of it, which says whether it is another picture than
+/// the last one.
 pub const Canvas = struct {
     style: *StyleCache,
+    emoji_tiles: *EmojiCache,
+    /// Whose points the rectangles are in.
     view: Object,
     /// Pixels per point.
     scale: f64,
+    /// Nothing was drawn yet and the pixels are transparent (`base`).
+    is_clear: bool = false,
+    digest: ?*Digest = null,
 
-    /// Only while `view` draws.
-    pub fn begin(style: *StyleCache, view: Object) Canvas {
+    /// In the current graphics context.
+    pub fn begin(v: *PaletteView, view: Object) Canvas {
+        const unit = CGContextConvertSizeToDeviceSpace(currentContext(), .{ .width = 1, .height = 1 });
+        return of(v, view, @max(1, @abs(unit.height)));
+    }
+
+    fn of(v: *PaletteView, view: Object, scale: f64) Canvas {
+        return .{ .style = &v.style, .emoji_tiles = &v.emoji_tiles, .view = view, .scale = scale };
+    }
+
+    fn currentContext() Object {
         const current = objc.msg(?Object, objc.class("NSGraphicsContext"), "currentContext", .{});
-        const context = objc.msg(Object, current.?, "CGContext", .{});
-        const unit = CGContextConvertSizeToDeviceSpace(context, .{ .width = 1, .height = 1 });
-        return .{ .style = style, .view = view, .scale = @max(1, @abs(unit.height)) };
+        return objc.msg(Object, current.?, "CGContext", .{});
+    }
+
+    const Step = enum { base, fill, round, stroke, line, lines, emoji, search, image, scrolled };
+
+    /// Takes note of a step and all it depends on. False when it has to be
+    /// drawn instead.
+    fn notes(c: Canvas, step: Step, args: anytype) bool {
+        const digest = c.digest orelse return false;
+        digest.update(&.{@backingInt(step)});
+        inline for (args) |arg| switch (@TypeOf(arg)) {
+            []const u8 => {
+                digest.update(std.mem.asBytes(&arg.len));
+                digest.update(arg);
+            },
+            f64, Rect => digest.update(std.mem.asBytes(&arg)),
+            else => digest.update(&.{@backingInt(arg)}),
+        };
+        return true;
+    }
+
+    /// The first colour in `r`, below everything else there.
+    pub fn base(c: Canvas, r: Rect, paint: Paint) void {
+        if (c.notes(.base, .{ r, paint })) return;
+        c.set(paint);
+        // Over nothing both are the same, and only one has to look.
+        NSRectFillUsingOperation(r, if (c.is_clear) copy else source_over);
+    }
+
+    /// Draws what of `list` the scroller shows, `list.draw(canvas, area)` in
+    /// the points of its document. `c` is the canvas of the scroller's parent.
+    pub fn scrolled(c: Canvas, s: Scroller, list: anytype) void {
+        const frame = objc.msg(Rect, s.view, "frame", .{});
+        const top = c.snap(s.offset());
+        const area = rect(0, top, frame.size.width, frame.size.height);
+        var inner = c;
+        inner.view = s.document;
+        if (c.notes(.scrolled, .{ frame, top })) return list.draw(inner, area);
+        const context = currentContext();
+        CGContextSaveGState(context);
+        defer CGContextRestoreGState(context);
+        CGContextClipToRect(context, frame);
+        CGContextTranslateCTM(context, frame.origin.x, frame.origin.y - top);
+        list.draw(inner, area);
     }
 
     pub fn fill(c: Canvas, r: Rect, paint: Paint) void {
+        if (c.notes(.fill, .{ r, paint })) return;
         c.set(paint);
         NSRectFillUsingOperation(r, source_over);
     }
 
     pub fn fillRounded(c: Canvas, r: Rect, radius: f64, paint: Paint) void {
+        if (c.notes(.round, .{ r, radius, paint })) return;
         c.set(paint);
         objc.msg(void, roundedPath(r, radius), "fill", .{});
     }
 
     /// A line of one point along the inside of `r`.
     pub fn strokeRounded(c: Canvas, r: Rect, radius: f64, paint: Paint) void {
+        if (c.notes(.stroke, .{ r, radius, paint })) return;
         c.set(paint);
         const path = roundedPath(inset(r, 0.5, 0.5), radius - 0.5);
         objc.msg(void, path, "setLineWidth:", .{@as(objc.CGFloat, 1)});
@@ -117,25 +192,17 @@ pub const Canvas = struct {
     /// width.
     pub fn text(c: Canvas, str: []const u8, r: Rect, o: TextOptions) void {
         if (str.len == 0 or r.size.width <= 0) return;
+        if (c.notes(.line, .{ str, r, o.font, o.paint, o.alignment })) return;
         const face = c.style.face(o.font);
         const top = r.origin.y + (r.size.height - face.lineHeight()) / 2;
         const baseline = c.snap(top + face.leading / 2 + face.ascent);
-        c.line(str, rect(r.origin.x, baseline, r.size.width, 0), o);
+        c.style.drawLine(str, rect(r.origin.x, baseline, r.size.width, 0), o.font, o.paint, o.alignment);
         if (c.style.log) |log| log.add(str, c.view, rect(r.origin.x, top, r.size.width, face.lineHeight()));
-    }
-
-    /// Without options, AppKit takes the origin for the start of the baseline.
-    fn line(c: Canvas, str: []const u8, r: Rect, o: TextOptions) void {
-        objc.msg(void, objc.nsString(str), "drawWithRect:options:attributes:context:", .{
-            r,
-            @as(objc.NSInteger, 0),
-            c.style.attributesOf(o.font, o.paint, o.alignment),
-            @as(?Object, null),
-        });
     }
 
     /// Text in as many lines as it needs; `wrappedHeight` says how many.
     pub fn wrapped(c: Canvas, str: []const u8, r: Rect, font: Font, paint: Paint) void {
+        if (c.notes(.lines, .{ str, r, font, paint })) return;
         // AppKit puts what a line is higher than its font above the text;
         // half of it belongs below.
         const face = c.style.face(font);
@@ -149,16 +216,21 @@ pub const Canvas = struct {
 
     /// A colour emoji in the middle of `r`. `font` is one of the emoji ones.
     pub fn emoji(c: Canvas, glyph: []const u8, r: Rect, font: Font) void {
+        if (c.notes(.emoji, .{ glyph, r, font })) return;
         const face = c.style.face(font);
         // The small ones hang a point lower in their line than the large one.
         const lift: f64 = if (font == .emoji_32) 0 else 1;
         const baseline = c.snap(r.origin.y + (r.size.height + face.ascent - face.descent) / 2 - lift);
-        c.line(glyph, rect(r.origin.x, baseline, r.size.width, 0), .{ .font = font, .alignment = .center });
+        const tile = c.emoji_tiles.get(c.style, glyph, font, c.scale) orelse return;
+        const x = c.snap(r.origin.x + (r.size.width - tile.size.width) / 2);
+        const at = rect(x, baseline - tile.baseline, tile.size.width, tile.size.height);
+        bitmap_mod.drawImage(currentContext(), tile.image, at);
     }
 
     /// The magnifying glass, `side` points square: a ring and a handle,
     /// drawn on 16 units.
     pub fn searchIcon(c: Canvas, x: f64, y: f64, side: f64, paint: Paint) void {
+        if (c.notes(.search, .{ x, y, side, paint })) return;
         c.set(paint);
         const unit = side / 16;
         const path = objc.msg(Object, objc.class("NSBezierPath"), "bezierPath", .{});
@@ -171,8 +243,10 @@ pub const Canvas = struct {
         objc.msg(void, path, "stroke", .{});
     }
 
-    pub fn image(_: Canvas, picture: Object, r: Rect) void {
-        objc.msg(void, picture, "drawInRect:", .{r});
+    pub fn icon(c: Canvas, picture: Icon, r: Rect) void {
+        // Not the image itself: a later one may have its address.
+        if (c.notes(.image, .{ picture.path, r })) return;
+        objc.msg(void, picture.image, "drawInRect:", .{r});
     }
 
     /// The background of a row, with the bar of a selected one.
@@ -189,7 +263,7 @@ pub const Canvas = struct {
     /// A row of `theme.row_height`.
     pub fn row(c: Canvas, r: Rect, m: Row) void {
         c.rowBackground(r, m.state);
-        c.tile(tileRect(r), m.tile);
+        c.drawTile(tileRect(r), m.tile);
         const right = r.origin.x + r.size.width - row_padding;
         var end = right;
         if (m.trailing.len > 0) {
@@ -212,7 +286,7 @@ pub const Canvas = struct {
         c.text(detail, below, .{ .font = .regular_11, .paint = .muted });
     }
 
-    fn tile(c: Canvas, r: Rect, t: Tile) void {
+    fn drawTile(c: Canvas, r: Rect, t: Tile) void {
         const radius = 7;
         switch (t) {
             .symbol => |s| {
@@ -223,7 +297,7 @@ pub const Canvas = struct {
                 c.fillRounded(r, radius, .surface);
                 c.emoji(glyph, r, .emoji_18);
             },
-            .icon => |picture| c.image(picture, r),
+            .icon => |picture| c.icon(picture, r),
         }
     }
 
@@ -269,7 +343,8 @@ pub const Press = struct {
 /// The class `name`: a flipped view whose object works on a `T`
 /// (`objc.setZig`), or on nothing once that was taken away. `T` has
 ///
-/// - `draw(t, dirty)`,
+/// - for a view with a picture of its own, `draw(t, canvas, area)`, and
+///   `picture`, the digest of the one its layer has, null at first,
 /// - for the mouse `hover(t, at)`, null when the pointer left, and
 ///   `press`, `drag` and `release(t, press)`,
 /// - for assistive apps `accessibleChildren(t)`, an `NSArray`, and
@@ -279,6 +354,7 @@ pub const Press = struct {
 /// What it does not declare stays as AppKit has it. `more` are further methods.
 pub fn viewClass(comptime T: type, comptime name: [:0]const u8, comptime more: []const objc.MethodSpec) objc.Class {
     const Imp = struct {
+        /// Only where there is no layer: a picture for the tests.
         fn draw(self: Object, _: objc.SEL, dirty: Rect) callconv(.c) void {
             const t = objc.getZig(T, self) orelse return;
             const pool = objc.Pool.push();
@@ -286,7 +362,52 @@ pub fn viewClass(comptime T: type, comptime name: [:0]const u8, comptime more: [
             // AppKit hands out more than the view: it does not clip views.
             const bounds = objc.msg(Rect, self, "bounds", .{});
             const inside = NSIntersectionRect(dirty, bounds);
-            if (inside.size.width > 0) t.draw(inside);
+            if (inside.size.width > 0) t.draw(.begin(t.owner, self), inside);
+        }
+
+        /// Gives the layer a new picture if the view would draw another one.
+        fn update(self: Object, _: objc.SEL) callconv(.c) void {
+            const t = objc.getZig(T, self) orelse return;
+            const pool = objc.Pool.push();
+            defer pool.pop();
+            // AppKit asks hidden views too; what shows one has it draw again.
+            if (objc.msg(objc.BOOL, self, "isHidden", .{})) return;
+            const layer = objc.msg(?Object, self, "layer", .{}) orelse return;
+            const bounds = objc.msg(Rect, self, "bounds", .{});
+            const scale = objc.msg(objc.CGFloat, layer, "contentsScale", .{});
+            var digest: Digest = .init(0);
+            digest.update(std.mem.asBytes(&bounds.size));
+            digest.update(std.mem.asBytes(&scale));
+            var canvas: Canvas = .of(t.owner, self, scale);
+            canvas.digest = &digest;
+            t.draw(canvas, bounds);
+            const picture = digest.final();
+            if (t.picture == picture and isThere(self, layer)) return;
+            // A new one each time: the window server may still read the last.
+            var surface = Surface.init(bounds.size, scale) orelse return;
+            defer surface.deinit();
+            surface.begin();
+            canvas.digest = null;
+            canvas.is_clear = true;
+            t.draw(canvas, bounds);
+            surface.end();
+            objc.msg(void, layer, "setContents:", .{surface.memory});
+            t.picture = picture;
+        }
+
+        /// Whether the layer still has its picture. It stays from now on if
+        /// it comes on screen; AppKit also asks for hidden panels.
+        fn isThere(self: Object, layer: Object) bool {
+            const memory = objc.msg(?Object, layer, "contents", .{}) orelse return false;
+            const window = objc.msg(?Object, self, "window", .{}) orelse return false;
+            const on_screen = objc.msg(objc.BOOL, window, "isVisible", .{});
+            return surface_mod.mark(memory, if (on_screen) .needed else .unchanged) != .gone;
+        }
+
+        /// On a screen with other pixels.
+        fn rescaled(self: Object, _: objc.SEL) callconv(.c) void {
+            objc.msgSuper(void, self, objc.class("NSView"), "viewDidChangeBackingProperties", .{});
+            redraw(self);
         }
 
         fn moved(self: Object, _: objc.SEL, event: Object) callconv(.c) void {
@@ -332,8 +453,13 @@ pub fn viewClass(comptime T: type, comptime name: [:0]const u8, comptime more: [
     };
     const base = [_]objc.MethodSpec{
         .{ .name = "isFlipped", .imp = &yes, .types = "B@:" },
-        .{ .name = "drawRect:", .imp = &Imp.draw, .types = "v@:{CGRect={CGPoint=dd}{CGSize=dd}}" },
     };
+    const drawn = if (@hasField(T, "picture")) [_]objc.MethodSpec{
+        .{ .name = "drawRect:", .imp = &Imp.draw, .types = "v@:{CGRect={CGPoint=dd}{CGSize=dd}}" },
+        .{ .name = "wantsUpdateLayer", .imp = &yes, .types = "B@:" },
+        .{ .name = "updateLayer", .imp = &Imp.update, .types = "v@:" },
+        .{ .name = "viewDidChangeBackingProperties", .imp = &Imp.rescaled, .types = "v@:" },
+    } else [_]objc.MethodSpec{};
     const mouse = if (@hasDecl(T, "press")) [_]objc.MethodSpec{
         .{ .name = "acceptsFirstMouse:", .imp = &yesFor, .types = "B@:@" },
         .{ .name = "mouseEntered:", .imp = &Imp.moved, .types = "v@:@" },
@@ -355,7 +481,7 @@ pub fn viewClass(comptime T: type, comptime name: [:0]const u8, comptime more: [
     return objc.defineClass(.{
         .name = name,
         .superclass = "NSView",
-        .methods = &(base ++ mouse ++ accessible ++ pressable ++ more[0..more.len].*),
+        .methods = &(base ++ drawn ++ mouse ++ accessible ++ pressable ++ more[0..more.len].*),
     });
 }
 
@@ -377,7 +503,7 @@ fn pointOf(view: Object, event: Object) Point {
 }
 
 /// Where the pointer is in `view` now, null outside of what is visible of it.
-fn pointerIn(view: Object) ?Point {
+pub fn pointerIn(view: Object) ?Point {
     const window = objc.msg(?Object, view, "window", .{}) orelse return null;
     if (!objc.msg(objc.BOOL, window, "isVisible", .{})) return null;
     const in_window = objc.msg(Point, window, "mouseLocationOutsideOfEventStream", .{});
@@ -436,9 +562,16 @@ pub fn addSubview(parent: Object, child: Object) void {
     objc.msg(void, parent, "addSubview:", .{child});
 }
 
-/// Draws all of `view` again with the next frame.
+/// Has `view` look with the next frame whether it draws something else now.
 pub fn redraw(view: Object) void {
     objc.msg(void, view, "setNeedsDisplay:", .{objc.YES});
+}
+
+/// Says what may become of the picture of a view nobody sees. If it goes,
+/// the view draws it again when it is asked next.
+pub fn markPicture(view: Object, state: surface_mod.State) void {
+    const layer = objc.msg(?Object, view, "layer", .{}) orelse return;
+    if (objc.msg(?Object, layer, "contents", .{})) |memory| _ = surface_mod.mark(memory, state);
 }
 
 pub fn setHidden(view: Object, hidden: bool) void {
@@ -450,7 +583,8 @@ pub fn setFrame(view: Object, frame: Rect) void {
 }
 
 /// A view that scrolls `document` up and down, with a bar that lies over the
-/// content and shows while it moves. The caller owns it; it owns `document`.
+/// content and shows while it moves. Before the first move there is none
+/// (`showBar`). The caller owns it; it owns `document`.
 pub const Scroller = struct {
     view: Object,
     clip: Object,
@@ -459,7 +593,6 @@ pub const Scroller = struct {
     pub fn init(document: Object) Scroller {
         const view = objc.msg(Object, objc.alloc("NSScrollView"), "initWithFrame:", .{Rect{}});
         objc.msg(void, view, "setDrawsBackground:", .{objc.NO});
-        objc.msg(void, view, "setHasVerticalScroller:", .{objc.YES});
         objc.msg(void, view, "setAutohidesScrollers:", .{objc.YES});
         objc.msg(void, view, "setDocumentView:", .{document});
         const clip = objc.msg(Object, view, "contentView", .{});
@@ -478,6 +611,21 @@ pub const Scroller = struct {
         objc.msg(void, s.view, "removeFromSuperview", .{});
         objc.release(s.view);
         s.* = undefined;
+    }
+
+    /// Something scrolled. AppKit would show the bar with every show of the
+    /// panel and fade it out again: 30 frames of work for each.
+    pub fn showBar(s: Scroller) void {
+        if (objc.msg(objc.BOOL, s.view, "hasVerticalScroller", .{})) return;
+        const window = objc.msg(?Object, s.view, "window", .{}) orelse return;
+        if (!objc.msg(objc.BOOL, window, "isVisible", .{})) return;
+        objc.msg(void, s.view, "setHasVerticalScroller:", .{objc.YES});
+        objc.msg(void, s.view, "flashScrollers", .{});
+    }
+
+    pub fn hideBar(s: Scroller) void {
+        if (objc.msg(objc.BOOL, s.view, "hasVerticalScroller", .{}))
+            objc.msg(void, s.view, "setHasVerticalScroller:", .{objc.NO});
     }
 
     pub fn offset(s: Scroller) f32 {
@@ -505,25 +653,17 @@ pub const Scroller = struct {
 const bounds_changed = @extern(*const Object, .{ .name = "NSViewBoundsDidChangeNotification" });
 
 /// Methods for the class of a `Scroller`'s document. `T` has
-/// `scrolled(t, pointer)`, told where the pointer is over the view.
-///
-/// AppKit would draw a few screens of rows ahead when it has time; drawing a
-/// row is quick enough to wait until it comes into view, and an emoji's
-/// first picture is not free.
+/// `scrolled(t, pointer)`, told where the pointer is over the view. The
+/// document takes clicks and says how far to scroll; what is seen of it, the
+/// view below the scroller draws (`Canvas.scrolled`).
 pub fn documentMethods(comptime T: type) []const objc.MethodSpec {
     const Imp = struct {
         fn scrolled(self: Object, _: objc.SEL, _: Object) callconv(.c) void {
             if (objc.getZig(T, self)) |t| t.scrolled(pointerIn(self));
         }
-
-        fn prepare(self: Object, _: objc.SEL, _: Rect) callconv(.c) void {
-            const visible = objc.msg(Rect, self, "visibleRect", .{});
-            objc.msgSuper(void, self, objc.class("NSView"), "prepareContentInRect:", .{visible});
-        }
     };
     return &.{
         .{ .name = "zugriffScrolled:", .imp = &Imp.scrolled, .types = "v@:@" },
-        .{ .name = "prepareContentInRect:", .imp = &Imp.prepare, .types = "v@:{CGRect={CGPoint=dd}{CGSize=dd}}" },
     };
 }
 

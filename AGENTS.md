@@ -18,9 +18,12 @@ The palette opens before any content work; this is not negotiable.
 - Once the hot keys and the socket are there, `Panel.prepare` has AppKit load its text input
   (about 40 ms), so the first show does not pay for it. Not in the UI process below: it shows
   at once.
-- After the first app list, `Panel.warmUp` draws what the first show and the first emoji picker
-  would otherwise make the system load, once per process. It runs in pieces of a few milliseconds
-  and only while the palette is hidden, never before the hot keys and never in the UI process.
+- After the first app list, `Panel.warmUp` has the hidden panel draw itself and gets the emoji of
+  the first picker ready, once per process. It runs in pieces of a few milliseconds and only while
+  the palette is hidden, never before the hot keys and never in the UI process.
+- What the start needs from the system and may be loaded off the main thread (the language, the
+  fonts, the GPUs: `mac/locale.zig`, `mac/ahead.zig`) is loaded beside `App.create`, by threads
+  that end by themselves. They touch no AppKit and look for no apps.
 - The one exception is opt-in: with `run --unload-after <s>` the hidden panel is closed after
   that long and the next show makes it again (about 40 ms more), or with `--unload-mode process`
   a daemon (`src/daemon.zig`) keeps only the hot keys and the socket and starts the palette as
@@ -37,6 +40,11 @@ The palette opens before any content work; this is not negotiable.
   method declares (`src/mac/objc.zig`).
 - The palette (`src/ui/*.zig`) knows no toolkit: it holds the state and says what to show. The
   views (`src/ui/appkit/`) draw that and hand it keys, text and clicks; they keep no palette state.
+- A view with a picture draws through `draw.Canvas` on the CPU into memory of its own that its
+  layer shows (`mac/surface.zig`), and only when the digest of what it draws changed. Do not give
+  it to Core Animation with a plain `drawRect:`: on a wide-gamut screen that takes twice the memory
+  and makes the main thread wait for the GPU (15 to 60 ms). What scrolls has no picture either:
+  the view below the `Scroller` draws the part in sight.
 - Which source wins: compiler and these rules, then the std source and the SDK headers, then any
   Zig skill or notes of the agent.
 - The toolchain comes from `mise.toml` and `mise.lock`; run commands through mise (`mise x -- zig …`).

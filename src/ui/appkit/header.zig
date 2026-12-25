@@ -73,11 +73,11 @@ pub const Header = struct {
     editor: Object,
     /// Over the hint; it is all that takes clicks.
     pointer: draw_mod.Pointer(void) = .{},
+    picture: ?u64 = null,
     /// The query's generation the field shows; null shows it again.
     shown: ?u64 = null,
-    placeholder: []const u8 = "",
-    /// Whether the editor has the placeholder too (`syncPlaceholder`).
-    placeholder_handed_on: bool = false,
+    /// What assistive apps call the field.
+    label: []const u8 = "",
     /// The field is being changed from here, not by the user.
     syncing: bool = false,
     /// The modifiers of the key the text input is working on.
@@ -116,7 +116,7 @@ pub const Header = struct {
         const l = h.layout(h.owner.scratch());
         h.placeField(l);
         h.syncField();
-        h.syncPlaceholder();
+        h.syncLabel();
         draw_mod.redraw(h.view);
     }
 
@@ -149,8 +149,11 @@ pub const Header = struct {
         return h.isEditing() and objc.msg(objc.BOOL, h.editor, "hasMarkedText", .{});
     }
 
-    /// Also of text an input method has not finished.
-    fn editorIsEmpty(h: *const Header) bool {
+    /// Whether the field shows nothing, not even text an input method has
+    /// not finished. Then what it asks for is drawn below it: a placeholder
+    /// of its own would start the editing anew each time it changes.
+    fn isEmpty(h: *const Header) bool {
+        if (!h.isEditing()) return h.owner.p.text().len == 0;
         const text = objc.msg(?Object, h.editor, "string", .{}) orelse return true;
         return objc.msg(objc.NSUInteger, text, "length", .{}) == 0;
     }
@@ -171,29 +174,20 @@ pub const Header = struct {
         draw_mod.setFrame(h.field, rect(l.field_x - cell_inset, y, w, cell_height));
     }
 
-    /// While the field is being edited, its editor draws the placeholder.
-    /// AppKit hands a new one on to it only while the editor is empty, and
-    /// never one the field has already. So one that came while there was a
-    /// text is taken back and set again as soon as that is gone.
-    fn syncPlaceholder(h: *Header) void {
+    /// Assistive apps call the field what it asks for.
+    fn syncLabel(h: *Header) void {
         const str = h.owner.p.placeholder;
-        const is_new = h.placeholder.ptr != str.ptr or h.placeholder.len != str.len;
-        const takes_it = h.isEditing() and h.editorIsEmpty();
-        if (!is_new and (h.placeholder_handed_on or !takes_it)) return;
-        h.placeholder = str;
-        h.placeholder_handed_on = takes_it;
-        const set = "setPlaceholderAttributedString:";
-        if (!is_new) objc.msg(void, h.field, set, .{@as(?Object, null)});
-        const attributes = h.owner.style.attributesOf(.regular_18, .placeholder, .left);
+        if (h.label.ptr == str.ptr and h.label.len == str.len) return;
+        h.label = str;
         const text = objc.nsString(str);
-        const styled = objc.msg(Object, objc.alloc("NSAttributedString"), "initWithString:attributes:", .{
-            text, attributes,
-        });
-        defer objc.release(styled);
-        objc.msg(void, h.field, set, .{styled});
-        // While it is being edited, the field does not do this by itself.
-        draw_mod.redraw(h.field);
         objc.msg(void, h.field, "setAccessibilityLabel:", .{text});
+        objc.msg(void, h.field, "setAccessibilityPlaceholderValue:", .{text});
+    }
+
+    /// Whether the editor holds exactly `text`, and nothing unfinished.
+    fn shows(h: *const Header, text: []const u8) bool {
+        if (!h.isEditing() or h.isComposing()) return false;
+        return std.mem.eql(u8, objc.fromNSString(objc.msg(?Object, h.editor, "string", .{})), text);
     }
 
     /// Takes over the query after the palette changed it by itself.
@@ -204,11 +198,12 @@ pub const Header = struct {
         h.syncing = true;
         defer h.syncing = false;
         const text = q.text();
-        objc.msg(void, h.field, "setStringValue:", .{objc.nsString(text)});
+        // A show finds the field as it is mostly, and replacing its text by
+        // the same takes a millisecond.
+        const replaces = !h.shows(text);
+        if (replaces) objc.msg(void, h.field, "setStringValue:", .{objc.nsString(text)});
         if (q.focused and !h.isEditing()) if (h.window()) |w| {
             _ = objc.msg(objc.BOOL, w, "makeFirstResponder:", .{h.field});
-            // The editor starts with the field's placeholder.
-            h.placeholder_handed_on = h.isEditing() and h.editorIsEmpty();
         };
         if (!h.isEditing()) return;
         // The input method's text is gone with the old query.
@@ -217,13 +212,15 @@ pub const Header = struct {
             if (objc.msg(?Object, h.editor, "inputContext", .{})) |context|
                 objc.msg(void, context, "discardMarkedText", .{});
         }
-        objc.msg(void, h.editor, "setString:", .{objc.nsString(text)});
+        if (replaces) objc.msg(void, h.editor, "setString:", .{objc.nsString(text)});
         const range: objc.NSRange = if (q.selection) |s| .{
             .location = objc.utf16Len(text[0..s.start]),
             .length = objc.utf16Len(text[s.start..s.end]),
         } else .{ .location = objc.utf16Len(text) };
-        objc.msg(void, h.editor, "setSelectedRange:", .{range});
-        objc.msg(void, h.editor, "scrollRangeToVisible:", .{range});
+        if (!std.meta.eql(range, objc.msg(objc.NSRange, h.editor, "selectedRange", .{}))) {
+            objc.msg(void, h.editor, "setSelectedRange:", .{range});
+            objc.msg(void, h.editor, "scrollRangeToVisible:", .{range});
+        }
         // ⌘Z would undo edits of a text that is no longer there.
         if (objc.msg(?Object, h.editor, "undoManager", .{})) |undo| objc.msg(void, undo, "removeAllActions", .{});
     }
@@ -443,17 +440,19 @@ pub const Header = struct {
         return l;
     }
 
-    pub fn draw(h: *Header, dirty: Rect) void {
+    pub fn draw(h: *Header, c: Canvas, _: Rect) void {
         const l = h.layout(h.owner.scratch());
-        const c: Canvas = .begin(&h.owner.style, h.view);
-        c.fill(dirty, .background);
-        c.fill(rect(0, 0, width, bar_height), .surface);
-        c.fill(rect(0, bar_height, width, 1), .border);
+        c.base(rect(0, 0, width, bar_height), .surface);
+        c.base(rect(0, bar_height, width, 1), .border);
         c.searchIcon(padding, (bar_height - icon_side) / 2, icon_side, .muted);
         if (l.chip) |chip| {
             c.fillRounded(chip.place, 6, .selection_overlay);
             const text = draw_mod.inset(chip.place, chip_padding, 0);
             c.text(chip.label, text, .{ .font = .regular_13, .paint = .accent });
+        }
+        if (h.isEmpty()) {
+            const line = rect(l.field_x, 0, l.field_width, bar_height);
+            c.text(h.owner.p.placeholder, line, .{ .font = .regular_18, .paint = .placeholder });
         }
         if (l.hint) |hint| {
             const radius = 5;
@@ -592,6 +591,8 @@ fn editorCompose(
     const at = if (replaced) at_caret else range;
     const name = "setMarkedText:selectedRange:replacementRange:";
     objc.msgSuper(void, self, objc.class(text_view), name, .{ text, selected, at });
+    // What the field asks for goes with the first key of a composition.
+    if (objc.getZig(Header, self)) |h| draw_mod.redraw(h.view);
     // Nothing left to compose: the field has another text than before and
     // does not report it.
     if (objc.getZig(Header, self)) |h| if (!h.isComposing()) h.textChanged();

@@ -31,6 +31,7 @@ const Part = struct { str: []const u8, room: Rect, look: draw_mod.TextOptions };
 pub const Footer = struct {
     owner: *PaletteView,
     view: objc.Object,
+    picture: ?u64 = null,
     accessible: a11y.Kept = .{},
 
     /// In place: the view points at `f`.
@@ -105,13 +106,11 @@ pub const Footer = struct {
         return f.accessible.keep(elements);
     }
 
-    pub fn draw(f: *Footer, dirty: Rect) void {
+    pub fn draw(f: *Footer, c: Canvas, _: Rect) void {
         const a = f.owner.scratch();
         const m = f.owner.p.footerModel(a);
-        const c: Canvas = .begin(&f.owner.style, f.view);
-        c.fill(dirty, .background);
-        c.fill(rect(0, 0, width, line_height), .border);
-        c.fill(bar, .surface);
+        c.base(rect(0, 0, width, line_height), .border);
+        c.base(bar, .surface);
         for (f.parts(a, m)) |part| c.text(part.str, part.room, part.look);
         switch (m.label) {
             .text => {},

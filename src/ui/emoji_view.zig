@@ -340,25 +340,29 @@ const opening_rows = 5;
 /// The most `openingGlyphs` gives: those rows and an icon per section.
 pub const opening_max = opening_rows * columns + 1 + Group.all.len;
 
-/// The emoji on screen when the picker opens without a query: the sections'
-/// icons, the recent ones and the first of the groups. For a view that gets
-/// them ready before that; they are static data.
-pub fn openingGlyphs(prefs: *const emoji.Prefs, buf: *[opening_max][]const u8) []const []const u8 {
+/// The icons of the sections and the emoji in the grid.
+pub const Glyphs = struct { icons: []const []const u8, cells: []const []const u8 };
+
+/// What is on screen when the picker opens without a query: of the emoji the
+/// recent ones and the first of the groups. For a view that gets them ready
+/// before that; they are static data.
+pub fn openingGlyphs(prefs: *const emoji.Prefs, buf: *[opening_max][]const u8) Glyphs {
     var list: std.ArrayList([]const u8) = .initBuffer(buf);
     if (prefs.recent_len > 0) list.appendAssumeCapacity(Section.icon(.recent));
     for (Group.all) |group| list.appendAssumeCapacity(group.icon());
+    const icons = list.items.len;
     var left: usize = opening_rows * columns;
     for (prefs.recentSlice()) |glyph| {
         list.appendAssumeCapacity(glyph);
         left -= 1;
     }
-    for (Group.all) |group| for (0..emoji.table_len) |i| {
+    grid: for (Group.all) |group| for (0..emoji.table_len) |i| {
         if (emoji.groupOf(i) != group) continue;
-        if (left == 0) return list.items;
+        if (left == 0) break :grid;
         list.appendAssumeCapacity(emoji.get(i).withTone(prefs.tone));
         left -= 1;
     };
-    return list.items;
+    return .{ .icons = list.items[0..icons], .cells = list.items[icons..] };
 }
 
 comptime {

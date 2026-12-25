@@ -6,7 +6,8 @@ const Object = objc.Object;
 
 const Context = *opaque {};
 const ColorSpace = *opaque {};
-const Image = *opaque {};
+/// `CGImageRef`.
+pub const Image = *opaque {};
 
 extern "c" fn CGBitmapContextCreate(
     data: ?*anyopaque,
@@ -18,17 +19,34 @@ extern "c" fn CGBitmapContextCreate(
     info: u32,
 ) ?Context;
 extern "c" fn CGBitmapContextCreateImage(context: Context) ?Image;
+extern "c" fn CGColorSpaceCopyPropertyList(space: ?ColorSpace) ?Object;
 extern "c" fn CGColorSpaceCreateWithName(name: Object) ?ColorSpace;
 extern "c" fn CGColorSpaceRelease(space: ?ColorSpace) void;
 extern "c" fn CGContextRelease(context: Context) void;
 extern "c" fn CGContextScaleCTM(context: Context, x: objc.CGFloat, y: objc.CGFloat) void;
 extern "c" fn CGContextTranslateCTM(context: Context, x: objc.CGFloat, y: objc.CGFloat) void;
+extern "c" fn CGContextDrawImage(context: Context, rect: objc.CGRect, image: Image) void;
 extern "c" fn CGImageRelease(image: Image) void;
 
 const srgb = @extern(*const Object, .{ .name = "kCGColorSpaceSRGB" });
-/// `kCGImageAlphaPremultipliedLast`, with 8 bits each for red, green, blue
-/// and alpha.
-const rgba: u32 = 1;
+/// `kCGImageAlphaPremultipliedFirst | kCGImageByteOrder32Little`: blue, green,
+/// red and alpha with 8 bits each. All bitmaps have the same pixels, so
+/// drawing one into another converts nothing.
+const bgra: u32 = 2 | 2 << 12;
+
+/// sRGB as other processes read it, for the caller to release.
+pub fn srgbPropertyList() ?Object {
+    const space = CGColorSpaceCreateWithName(srgb.*);
+    defer CGColorSpaceRelease(space);
+    return CGColorSpaceCopyPropertyList(space);
+}
+
+pub fn pixelsOf(size: objc.CGSize, scale: objc.CGFloat) struct { wide: usize, high: usize } {
+    return .{ .wide = @ceil(size.width * scale), .high = @ceil(size.height * scale) };
+}
+
+/// Memory to draw into that someone else has.
+pub const Memory = struct { bytes: *anyopaque, bytes_per_row: usize };
 
 pub const Bitmap = struct {
     context: Context,
@@ -36,13 +54,22 @@ pub const Bitmap = struct {
 
     /// `size` points of `scale` pixels, transparent. Null without memory.
     pub fn init(size: objc.CGSize, scale: objc.CGFloat) ?Bitmap {
-        const wide: usize = @ceil(size.width * scale);
-        const high: usize = @ceil(size.height * scale);
+        return make(null, 0, size, scale);
+    }
+
+    /// The same in `memory`, which has to be there as long as the bitmap.
+    pub fn over(memory: Memory, size: objc.CGSize, scale: objc.CGFloat) ?Bitmap {
+        return make(memory.bytes, memory.bytes_per_row, size, scale);
+    }
+
+    fn make(data: ?*anyopaque, bytes_per_row: usize, size: objc.CGSize, scale: objc.CGFloat) ?Bitmap {
+        const pixels = pixelsOf(size, scale);
         const space = CGColorSpaceCreateWithName(srgb.*);
         defer CGColorSpaceRelease(space);
-        const context = CGBitmapContextCreate(null, wide, high, 8, 0, space, rgba) orelse return null;
+        const context = CGBitmapContextCreate(data, pixels.wide, pixels.high, 8, bytes_per_row, space, bgra) orelse
+            return null;
         // As a flipped view: from the top left, y grows downwards.
-        CGContextTranslateCTM(context, 0, @floatFromInt(high));
+        CGContextTranslateCTM(context, 0, @floatFromInt(pixels.high));
         CGContextScaleCTM(context, scale, -scale);
         return .{ .context = context, .size = size };
     }
@@ -66,17 +93,38 @@ pub const Bitmap = struct {
         objc.msg(void, objc.class("NSGraphicsContext"), "restoreGraphicsState", .{});
     }
 
+    /// What was drawn, for `drawImage`. The caller releases it.
+    pub fn image(b: *const Bitmap) ?Image {
+        return CGBitmapContextCreateImage(b.context);
+    }
+
     /// What was drawn, as a new `NSBitmapImageRep` of the bitmap's size in
     /// points: an `NSImage` with one per scale has the right pixels for
     /// every screen.
     pub fn picture(b: *const Bitmap) ?Object {
-        const copy = CGBitmapContextCreateImage(b.context) orelse return null;
-        defer CGImageRelease(copy);
+        const copy = b.image() orelse return null;
+        defer releaseImage(copy);
         const rep = objc.msg(?Object, objc.alloc("NSBitmapImageRep"), "initWithCGImage:", .{copy}) orelse return null;
         objc.msg(void, rep, "setSize:", .{b.size});
         return rep;
     }
 };
+
+pub fn releaseImage(image: Image) void {
+    CGImageRelease(image);
+}
+
+/// Draws `image` upright into a context whose y grows downwards, an object
+/// from `NSGraphicsContext`.
+pub fn drawImage(context: Object, image: Image, rect: objc.CGRect) void {
+    const c: Context = @ptrCast(context);
+    const bottom = rect.origin.y + rect.size.height;
+    CGContextTranslateCTM(c, 0, bottom);
+    CGContextScaleCTM(c, 1, -1);
+    CGContextDrawImage(c, .{ .origin = .{ .x = rect.origin.x }, .size = rect.size }, image);
+    CGContextScaleCTM(c, 1, -1);
+    CGContextTranslateCTM(c, 0, -bottom);
+}
 
 const testing = std.testing;
 

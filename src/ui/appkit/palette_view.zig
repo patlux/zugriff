@@ -13,6 +13,7 @@ const texts = @import("../texts.zig");
 const a11y = @import("a11y.zig");
 const draw = @import("draw.zig");
 const style_mod = @import("style.zig");
+const EmojiCache = @import("emoji_cache.zig").EmojiCache;
 const Header = @import("header.zig").Header;
 const Body = @import("body_view.zig").Body;
 const EmojiGrid = @import("emoji_grid_view.zig").EmojiGrid;
@@ -29,11 +30,12 @@ const scratch_kept_bytes = 64 * 1024;
 pub const PaletteView = struct {
     gpa: Allocator,
     p: *Palette,
-    /// The view that holds the parts. It draws nothing itself, so it costs
-    /// no memory of its own.
+    /// The view that holds the parts. It gives them their background, as a
+    /// colour of its layer: that takes no memory and no time to draw.
     root: objc.Object,
     style: style_mod.StyleCache,
     icons: style_mod.IconCache,
+    emoji_tiles: EmojiCache,
     header: Header,
     body: Body,
     emoji: EmojiGrid,
@@ -57,32 +59,41 @@ pub const PaletteView = struct {
             .root = root,
             .style = .init(),
             .icons = .init(gpa),
+            .emoji_tiles = .init(gpa),
             .header = undefined,
             .body = undefined,
             .emoji = undefined,
             .footer = undefined,
             .arena = .init(gpa),
         };
+        objc.setZig(root, v);
         v.header.init(v);
         v.body.init(v);
         v.emoji.init(v);
         v.footer.init(v, height - footer_mod.height);
-        for ([_]objc.Object{ v.header.view, v.body.view, v.emoji.view, v.footer.view }) |part|
-            draw.addSubview(root, part);
+        for (v.parts()) |part| draw.addSubview(root, part);
         v.sync();
         return v;
+    }
+
+    fn parts(v: *const PaletteView) [4]objc.Object {
+        return .{ v.header.view, v.body.view, v.emoji.view, v.footer.view };
     }
 
     pub fn destroy(v: *PaletteView) void {
         const pool = objc.Pool.push();
         defer pool.pop();
+        // The window server may hold on to the pictures of a closed window.
+        for (v.parts()) |part| draw.markPicture(part, .gone);
         v.header.deinit();
         v.body.deinit();
         v.emoji.deinit();
         v.footer.deinit();
+        objc.setZig(v.root, null);
         objc.msg(void, v.root, "removeFromSuperview", .{});
         objc.release(v.root);
         v.icons.deinit();
+        v.emoji_tiles.deinit();
         v.style.deinit();
         v.arena.deinit();
         const gpa = v.gpa;
@@ -100,9 +111,16 @@ pub const PaletteView = struct {
         const picking = v.p.screen() == .emoji;
         draw.setHidden(v.emoji.view, !picking);
         draw.setHidden(v.body.view, picking);
+        draw.markPicture(if (picking) v.body.view else v.emoji.view, .spare);
         if (picking) v.emoji.sync() else v.body.sync();
         v.footer.sync();
         v.speakSelection(false);
+    }
+
+    /// For a panel that just came to the front: what lies under the pointer
+    /// has its look in the first picture already. AppKit says it later.
+    pub fn findPointer(v: *PaletteView) void {
+        if (v.p.screen() == .emoji) v.emoji.findPointer() else v.body.findPointer();
     }
 
     /// Has VoiceOver say the selected row, or what stands in place of the
@@ -129,17 +147,26 @@ pub const PaletteView = struct {
     /// The panel was hidden: timers end, and only the icons the next show
     /// starts with stay.
     pub fn onClosed(v: *PaletteView) void {
+        v.sparePictures();
         v.body.closed();
         v.emoji.closed();
         v.header.closed();
         v.icons.trim(style_mod.IconCache.closed_kept);
+        v.emoji_tiles.trim(EmojiCache.kept);
         v.spoken = 0;
+    }
+
+    /// For a panel nobody sees: the system may take the memory of its
+    /// pictures. What is gone is drawn again with the next show.
+    pub fn sparePictures(v: *PaletteView) void {
+        for (v.parts()) |part| draw.markPicture(part, .spare);
     }
 
     /// The palette gives back what it can (`Palette.unloaded`).
     pub fn onUnloaded(v: *PaletteView) void {
         v.onClosed();
         v.icons.trim(0);
+        v.emoji_tiles.trim(0);
     }
 
     /// Memory for the strings of one frame or one answer: the next call
@@ -154,8 +181,26 @@ fn rootClass() objc.Class {
     return objc.defineClass(.{
         .name = "ZugriffPaletteView",
         .superclass = "NSView",
-        .methods = &.{.{ .name = "isFlipped", .imp = &draw.yes, .types = "B@:" }},
+        .methods = &.{
+            .{ .name = "isFlipped", .imp = &draw.yes, .types = "B@:" },
+            .{ .name = "wantsUpdateLayer", .imp = &draw.yes, .types = "B@:" },
+            .{ .name = "updateLayer", .imp = &setBackground, .types = "v@:" },
+            .{ .name = "drawRect:", .imp = &drawBackground, .types = "v@:{CGRect={CGPoint=dd}{CGSize=dd}}" },
+        },
     });
+}
+
+fn setBackground(self: objc.Object, _: objc.SEL) callconv(.c) void {
+    const v = objc.getZig(PaletteView, self) orelse return;
+    const layer = objc.msg(?objc.Object, self, "layer", .{}) orelse return;
+    const color = objc.msg(objc.Object, v.style.color(.background), "CGColor", .{});
+    objc.msg(void, layer, "setBackgroundColor:", .{color});
+}
+
+/// The same where there is no layer: in a picture for the tests.
+fn drawBackground(self: objc.Object, _: objc.SEL, dirty: draw.Rect) callconv(.c) void {
+    const v = objc.getZig(PaletteView, self) orelse return;
+    draw.Canvas.begin(v, self).fill(dirty, .background);
 }
 
 comptime {
@@ -171,6 +216,7 @@ const calc_view = @import("../calc_view.zig");
 const emoji_view = @import("../emoji_view.zig");
 const offscreen = @import("offscreen.zig");
 const Offscreen = offscreen.Offscreen;
+const Picture = offscreen.Picture;
 const TestPalette = palette.TestPalette;
 
 const grid_top = theme.header_height + 1;
@@ -341,7 +387,7 @@ test "the field being edited asks for what its screen searches" {
     const p = &f.t.palette;
     const o = &f.o;
     o.panel.prepare();
-    // Nothing was typed yet: AppKit's editor takes either one over.
+    // Nothing was typed yet.
     const asks_apps = try headerPixels(&f);
     defer testing.allocator.free(asks_apps);
     try p.showEmoji();
@@ -378,7 +424,7 @@ test "the field being edited asks for what its screen searches" {
         defer testing.allocator.free(now);
         try testing.expectEqualSlices(u8, asks_emoji, now);
     }
-    // What was deleted before the placeholder came can still be taken back.
+    // What was deleted can still be taken back.
     o.chord('z', .{ .cmd = true });
     try f.expectQuery("herz");
 }
@@ -817,6 +863,116 @@ test "an icon is decoded once and its file's bytes are dropped" {
     try std.Io.Dir.cwd().deleteFile(io, file);
     try testing.expect(!try f.o.hasText("Z"));
     try testing.expectEqual(@as(usize, 0), f.t.fake.take().len);
+}
+
+/// The picture a part's layer has.
+fn contentsOf(view: objc.Object) ?objc.Object {
+    const layer = objc.msg(?objc.Object, view, "layer", .{}) orelse return null;
+    return objc.msg(?objc.Object, layer, "contents", .{});
+}
+
+/// As AppKit does before the next frame.
+fn display(f: *Fixture) void {
+    f.o.view.sync();
+    objc.msg(void, objc.class("CATransaction"), "flush", .{});
+}
+
+test "a part gets a new picture only when it looks different" {
+    var f: Fixture = undefined;
+    try f.init(&.{ "Arc", "Zed" });
+    defer f.deinit();
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const v = f.o.view;
+    display(&f);
+    const body = contentsOf(v.body.view) orelse return error.NoPicture;
+    const footer = contentsOf(v.footer.view) orelse return error.NoPicture;
+    display(&f);
+    try testing.expectEqual(body, contentsOf(v.body.view).?);
+    f.o.key(.down, .{});
+    display(&f);
+    const moved = contentsOf(v.body.view).?;
+    try testing.expect(moved != body);
+    try testing.expectEqual(footer, contentsOf(v.footer.view).?);
+    // The list that scrolls and the root have none of their own.
+    try testing.expect(contentsOf(v.body.rows.view) == null and contentsOf(v.root) == null);
+    // The hidden picker is drawn when it comes, and the rows stay as they were.
+    try testing.expect(contentsOf(v.emoji.view) == null);
+    try f.t.palette.showEmoji();
+    display(&f);
+    try testing.expect(contentsOf(v.emoji.view) != null);
+    try testing.expectEqual(moved, contentsOf(v.body.view).?);
+}
+
+test "a picture the system took is drawn again" {
+    var f: Fixture = undefined;
+    try f.init(&.{ "Arc", "Zed" });
+    defer f.deinit();
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const v = f.o.view;
+    display(&f);
+    const body = contentsOf(v.body.view).?;
+    v.onClosed();
+    display(&f);
+    try testing.expectEqual(body, contentsOf(v.body.view).?);
+    v.onClosed();
+    draw.markPicture(v.body.view, .gone);
+    display(&f);
+    try testing.expect(contentsOf(v.body.view).? != body);
+    var before = try f.o.frame();
+    defer before.deinit();
+    v.onClosed();
+    for (v.parts()) |part| draw.markPicture(part, .gone);
+    display(&f);
+    var after = try Picture.of(v);
+    defer after.deinit();
+    try testing.expectEqualSlices(u8, before.data().?, after.data().?);
+}
+
+/// The pixels of the frame below the header.
+fn belowHeader(p: Picture) []const u8 {
+    return p.data().?[theme.header_height * offscreen.scale * offscreen.pixels_wide * 4 ..];
+}
+
+test "the layers show what the views draw without them, also scrolled" {
+    var titles: [20][]const u8 = undefined;
+    for (&titles, 'a'..) |*title, ch| title.* = &[_]u8{@intCast(ch)};
+    var f: Fixture = undefined;
+    try f.init(&titles);
+    defer f.deinit();
+    const p = &f.t.palette;
+    for ([_][]const u8{ "", "=", "12 * 3", ":", ":herz" }, 0..) |query, i| {
+        try p.reset();
+        try p.setQuery(query);
+        // The end of the list, cut off in the middle of a row.
+        if (i == 0) for (0..12) |_| f.o.key(.down, .{});
+        var layers = try f.o.frame();
+        defer layers.deinit();
+        const plain: *PaletteView = try .create(testing.allocator, p);
+        defer plain.destroy();
+        // A view that is made later starts at the top.
+        if (i == 0) objc.msg(void, plain.body.rows.scroller.clip, "scrollToPoint:", .{
+            draw.Point{ .x = 0, .y = f.o.view.body.rows.scroller.offset() },
+        });
+        var drawn: Picture = try .of(plain);
+        defer drawn.deinit();
+        for (belowHeader(layers), belowHeader(drawn)) |a, b| try testing.expect(@max(a, b) - @min(a, b) <= 2);
+    }
+}
+
+test "what the field asks for goes with the first key of a composition" {
+    var f: Fixture = undefined;
+    try f.init(&.{});
+    defer f.deinit();
+    const placeholder = f.t.palette.placeholder;
+    try testing.expect(try f.o.hasText(placeholder));
+    f.compose("´");
+    try testing.expect(!try f.o.hasText(placeholder));
+    f.compose("");
+    try testing.expect(try f.o.hasText(placeholder));
+    f.o.typeText("z");
+    try testing.expect(!try f.o.hasText(placeholder));
 }
 
 /// The labels of what assistive apps find in `view`, and the selected one.

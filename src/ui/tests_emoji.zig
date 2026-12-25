@@ -138,10 +138,10 @@ test "the glyphs to get ready are those the picker opens with" {
         var seen: usize = 0;
         for (k.cells.items, 0..) |cell, i| {
             if (emoji_view.cellRect(k, i).?.y >= in_view.size.height) break;
-            try testing.expect(has(glyphs, cell.glyph));
+            try testing.expect(has(glyphs.cells, cell.glyph));
             seen += 1;
         }
         try testing.expect(seen > 3 * emoji_view.columns);
-        for (k.sections.items) |s| try testing.expect(has(glyphs, s.section.icon()));
+        for (k.sections.items) |s| try testing.expect(has(glyphs.icons, s.section.icon()));
     }
 }

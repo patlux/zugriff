@@ -1,10 +1,11 @@
 //! The emoji picker between header and footer: the category bar over the
 //! grid, the permission question, or the note that nothing matches.
 //!
-//! Two views: `EmojiGrid` draws what stays in place, `Cells` the grid that
-//! scrolls. Where every line, cell and skin tone lies is
-//! `emoji_view.zig`'s, which also decides what a click means. AppKit draws
-//! the emoji in colour by itself; only the lines in view are drawn.
+//! Two views: `EmojiGrid` with what stays in place, `Cells` with the grid
+//! that scrolls; both draw into the picture `EmojiGrid` has. Where every
+//! line, cell and skin tone lies is `emoji_view.zig`'s, which also decides
+//! what a click means. AppKit draws the emoji in colour by itself; only the
+//! lines in view are drawn.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const objc = @import("../../mac/objc.zig");
@@ -51,6 +52,7 @@ pub const EmojiGrid = struct {
     owner: *PaletteView,
     view: Object,
     cells: Cells,
+    picture: ?u64 = null,
     pointer: draw_mod.Pointer(Target) = .{},
     accessible: a11y.Kept = .{},
 
@@ -87,6 +89,16 @@ pub const EmojiGrid = struct {
             g.cells.sync(rect(0, top, width, height - top));
         }
         g.accessible.drop();
+        g.redraw();
+    }
+
+    pub fn findPointer(g: *EmojiGrid) void {
+        g.hover(draw_mod.pointerIn(g.view));
+        const k = &g.owner.p.emoji;
+        if (k.prompt == null and k.cells.items.len > 0) g.cells.hover(draw_mod.pointerIn(g.cells.view));
+    }
+
+    fn redraw(g: *EmojiGrid) void {
         draw_mod.redraw(g.view);
     }
 
@@ -95,13 +107,14 @@ pub const EmojiGrid = struct {
     pub fn closed(g: *EmojiGrid) void {
         g.pointer = .{};
         g.cells.pointer = .{};
+        g.cells.scroller.hideBar();
         g.cells.cancelPress();
     }
 
     // The mouse and assistive apps.
 
     pub fn hover(g: *EmojiGrid, at: ?Point) void {
-        if (g.pointer.move(if (at) |point| g.targetAt(point) else null)) draw_mod.redraw(g.view);
+        if (g.pointer.move(if (at) |point| g.targetAt(point) else null)) g.redraw();
     }
 
     pub fn press(g: *EmojiGrid, event: draw_mod.Press) void {
@@ -219,14 +232,13 @@ pub const EmojiGrid = struct {
 
     // Drawing.
 
-    pub fn draw(g: *EmojiGrid, dirty: Rect) void {
+    pub fn draw(g: *EmojiGrid, c: Canvas, _: Rect) void {
         const p = g.owner.p;
         const a = g.owner.scratch();
-        const c: Canvas = .begin(&g.owner.style, g.view);
-        c.fill(dirty, .background);
         if (emoji_view.promptRows(p, a)) |rows| return g.drawPrompt(c, &rows);
         if (p.emoji.cells.items.len == 0) return g.emptyLines().draw(c, emoji_view.emptyStateModel(p, a));
         if (p.emoji.sections.items.len > 0) g.drawBar(c);
+        c.scrolled(g.cells.scroller, &g.cells);
     }
 
     fn drawBar(g: *EmojiGrid, c: Canvas) void {
@@ -311,7 +323,6 @@ pub const Cells = struct {
         const offset = emoji_view.takeScroll(k, tops, g.scroller.offset(), view_h);
         g.scroller.place(frame, emoji_view.totalHeight(k), offset);
         g.accessible.drop();
-        draw_mod.redraw(g.view);
     }
 
     /// Other lines are in view and under the pointer. The cell held down is
@@ -319,6 +330,8 @@ pub const Cells = struct {
     pub fn scrolled(g: *Cells, pointer: ?Point) void {
         g.cancelPress();
         g.accessible.drop();
+        g.scroller.showBar();
+        g.owner.emoji.redraw();
         if (pointer) |at| g.hover(at);
     }
 
@@ -329,7 +342,7 @@ pub const Cells = struct {
     // The mouse.
 
     pub fn hover(g: *Cells, at: ?Point) void {
-        if (g.pointer.move(if (at) |point| g.hitAt(point) else null)) draw_mod.redraw(g.view);
+        if (g.pointer.move(if (at) |point| g.hitAt(point) else null)) g.owner.emoji.redraw();
     }
 
     pub fn press(g: *Cells, event: draw_mod.Press) void {
@@ -435,12 +448,12 @@ pub const Cells = struct {
 
     // Drawing.
 
-    pub fn draw(g: *Cells, dirty: Rect) void {
+    /// The lines in `area`, see `Canvas.scrolled`.
+    pub fn draw(g: *Cells, c: Canvas, area: Rect) void {
         const p = g.owner.p;
         const k = &p.emoji;
-        const c: Canvas = .begin(&g.owner.style, g.view);
         const tops = emoji_view.lineOffsets(k, g.owner.scratch()) catch return;
-        const first, const end = linesIn(k, tops, dirty);
+        const first, const end = linesIn(k, tops, area);
         for (k.lines.items[first..end], tops[first..end]) |l, top| switch (l) {
             .section => |s| {
                 const line = rect(padding, top + 10, width - 2 * padding, 15);
