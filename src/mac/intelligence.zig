@@ -3,9 +3,9 @@
 //! On macOS 27 AppKit does this for every app on its own, and each step
 //! loads a chain of system frameworks the palette never uses (AppIntents,
 //! WritingToolsUI, GenerativeModels and, through them, WebKit): about 500
-//! images on the start path and 130 more at the first show. Measured on
+//! images on the start path and hundreds more at the first show. Measured on
 //! macOS 27.2: 1168 images after the start without this, 659 with it. The
-//! steps, each an Objective-C method:
+//! steps, seven Objective-C methods:
 //!
 //! - `-[NSApplication init]` registers the app with App Intents
 //!   (`_registerApplicationWithUIIntelligence`).
@@ -15,6 +15,10 @@
 //!   (`addObserverForEnhancedSiriAvailabilityDidChangeUsingBlock:`).
 //! - A focused text field checks whether to offer the Writing Tools
 //!   (`_startDwellingCheck`, `NSCampoLightweightUIController isEligible`).
+//! - A moment after the selection in that field changed, its input context
+//!   loads WritingToolsUI on the main thread
+//!   (`_textInputClientDidUpdateSelectionDebounced`): 1145 images after the
+//!   first show with only the other six replaced, 782 with this one as well.
 //!
 //! There is no default or Info.plist key for any of them, so `optOut`
 //! replaces these methods with ones that do nothing. They are private: a
@@ -79,6 +83,13 @@ const hooks = [_]Hook{
     .{
         .class = "NSTextInputContext",
         .selector = "_startDwellingCheck",
+        .side = .instance,
+        .types = "v16@0:8",
+        .imp = &ignore,
+    },
+    .{
+        .class = "NSTextInputContext",
+        .selector = "_textInputClientDidUpdateSelectionDebounced",
         .side = .instance,
         .types = "v16@0:8",
         .imp = &ignore,

@@ -1,13 +1,16 @@
-//! The palette, driven like the panel is: keys, typing and paste, rendered
-//! offscreen with ui.Tester. No window, no clipboard, no hot key.
+//! The palette, driven as the panel drives it: keys, typing and paste, drawn
+//! offscreen (`appkit/offscreen.zig`). Nothing comes on screen, and neither
+//! the clipboard nor a hot key is touched.
 const std = @import("std");
 const testing = std.testing;
-const nanoui = @import("nanoui");
-const ui = nanoui.ui;
-const S = ui.Shortcut;
 const core = @import("../core.zig");
+const objc = @import("../mac/objc.zig");
 const theme = @import("theme.zig");
 const palette_mod = @import("palette.zig");
+const style = @import("appkit/style.zig");
+const Offscreen = @import("appkit/offscreen.zig").Offscreen;
+const IconCache = style.IconCache;
+const tiny_png = &style.tiny_png;
 const Palette = palette_mod.Palette;
 const Event = palette_mod.Event;
 const Item = core.Item;
@@ -106,11 +109,11 @@ pub const Fake = struct {
 /// What a test's calculation may take: far beyond any task of the tests.
 pub const test_budget_ns: u64 = 5 * std.time.ns_per_s;
 
-/// A palette with its tester and fake host, at the panel's size.
+/// A palette with its fake host, in a panel that never comes on screen.
 pub const Harness = struct {
     fake: Fake,
     palette: Palette,
-    t: ui.Tester,
+    o: Offscreen,
 
     pub fn init(h: *Harness, apps: []const Item) !void {
         return h.initIn(apps, .de);
@@ -122,72 +125,91 @@ pub const Harness = struct {
     }
 
     pub fn initLocale(h: *Harness, apps: []const Item, locale: core.Locale) !void {
+        if (!objc.isMainThread()) return error.SkipZigTest;
         h.fake = .{ .arena = .init(testing.allocator) };
+        errdefer h.fake.arena.deinit();
         const home = std.mem.span(std.c.getenv("HOME").?);
         h.palette = .init(testing.allocator, testing.io, home, locale, h.fake.host());
+        errdefer h.palette.deinit();
         // The palette's 10 ms are for a person typing; under a loaded test
         // run they would drop results at random.
         h.palette.calc.budget_ns = test_budget_ns;
         _ = try h.palette.setCatalog(apps);
-        try h.t.init(
-            testing.allocator,
-            .init(&h.palette, Palette.view),
-            .{ .width = 640, .height = 420, .theme = theme.window },
-        );
+        try h.o.init(testing.allocator, &h.palette);
     }
 
     pub fn deinit(h: *Harness) void {
-        h.t.deinit();
+        h.o.deinit();
         h.palette.deinit();
         h.fake.arena.deinit();
         h.* = undefined;
     }
 
     pub fn typeText(h: *Harness, s: []const u8) void {
-        h.t.typeText(s);
+        h.o.typeText(s);
     }
 
-    pub fn key(h: *Harness, k: anytype) void {
-        h.t.key(k);
+    pub fn key(h: *Harness, k: palette_mod.Key, m: palette_mod.Mods) void {
+        h.o.key(k, m);
     }
 
-    pub fn chord(h: *Harness, s: S) void {
-        _ = h.t.shortcut(s);
+    /// A letter or digit with modifiers.
+    pub fn chord(h: *Harness, ch: u8, m: palette_mod.Mods) void {
+        h.o.chord(ch, m);
     }
 
     pub fn enter(h: *Harness) void {
-        h.t.key(.enter);
+        h.key(.enter, .{});
     }
 
     pub fn down(h: *Harness) void {
-        h.chord(.{ .key = S.down });
+        h.key(.down, .{});
     }
 
     pub fn up(h: *Harness) void {
-        h.chord(.{ .key = S.up });
+        h.key(.up, .{});
     }
 
-    /// Empties the field, as ⌘A ⌫ does.
+    /// Empties the field: ⌘A ⌫.
     pub fn clear(h: *Harness) void {
-        h.t.textOps(&.{.{ .command = .select_all }});
-        h.t.key(.backspace);
+        h.chord('a', .{ .cmd = true });
+        h.key(.backspace, .{});
     }
 
     pub fn paste(h: *Harness, s: []const u8) void {
         h.fake.clipboard = s;
-        h.chord(.{ .key = 'v', .cmd = true });
+        h.chord('v', .{ .cmd = true });
     }
 
-    pub fn query(h: *Harness) []const u8 {
-        return h.palette.text();
+    /// The query is `want`, and the field on screen says so too.
+    pub fn expectQuery(h: *Harness, want: []const u8) !void {
+        try testing.expectEqualStrings(want, h.palette.text());
+        try testing.expectEqualStrings(want, h.o.fieldText());
+    }
+
+    /// Brings the view to a palette that was changed without it.
+    pub fn sync(h: *Harness) void {
+        h.o.view.sync();
+    }
+
+    /// Draws what is on screen now.
+    pub fn frame(h: *Harness) !void {
+        var picture = try h.o.frame();
+        picture.deinit();
+    }
+
+    /// As the panel and the agent close it.
+    pub fn close(h: *Harness) !void {
+        h.o.view.onClosed();
+        try h.palette.closed(h.fake.now);
     }
 
     /// Closes, lets `seconds` pass, and shows the palette again.
     pub fn reopenAfter(h: *Harness, seconds: i64) !void {
-        try h.palette.closed(h.fake.now);
+        try h.close();
         h.fake.now += seconds * std.time.ms_per_s;
         try h.palette.prepareShow(h.fake.now);
-        h.t.frame();
+        h.sync();
     }
 };
 
@@ -232,7 +254,7 @@ test "a typed app name opens the app" {
     defer h.deinit();
     try testing.expectEqual(@as(usize, 2), h.palette.resultCount());
     h.typeText("zed");
-    try testing.expectEqualStrings("zed", h.query());
+    try h.expectQuery("zed");
     try testing.expectEqual(@as(usize, 1), h.palette.resultCount());
     h.enter();
     try expectLaunch(h.fake.nextActivation(), "Zed");
@@ -245,9 +267,9 @@ test "keys typed before the panel had the keyboard join the query" {
     try h.init(apps.items);
     defer h.deinit();
     try h.palette.typeAhead("zot");
-    h.t.frame();
+    h.sync();
     h.typeText("e");
-    try testing.expectEqualStrings("zote", h.palette.text());
+    try h.expectQuery("zote");
     h.enter();
     try expectLaunch(h.fake.nextActivation(), "Zotero");
 }
@@ -278,8 +300,8 @@ test "the arrows choose the app" {
     h.enter();
     try expectLaunch(h.fake.nextActivation(), "Zotero");
     h.up();
-    h.chord(.{ .key = 'n', .ctrl = true });
-    h.chord(.{ .key = 'p', .ctrl = true });
+    h.chord('n', .{ .ctrl = true });
+    h.chord('p', .{ .ctrl = true });
     h.enter();
     try expectLaunch(h.fake.nextActivation(), "Zoom");
 }
@@ -288,11 +310,11 @@ test "escape closes whatever modifiers are held" {
     var h: Harness = undefined;
     try h.init(&.{});
     defer h.deinit();
-    h.chord(.{ .key = S.escape, .shift = true });
+    h.key(.escape, .{ .shift = true });
     try testing.expect(h.fake.take()[0] == .dismiss);
-    h.chord(.{ .key = S.escape });
+    h.key(.escape, .{});
     try testing.expect(h.fake.take()[0] == .dismiss);
-    h.chord(.{ .key = 'q', .cmd = true });
+    h.chord('q', .{ .cmd = true });
     try testing.expect(h.fake.take()[0] == .quit);
 }
 
@@ -302,8 +324,8 @@ test "tab and path-like queries stay in the app list" {
     var h: Harness = undefined;
     try h.init(apps.items);
     defer h.deinit();
-    h.chord(.{ .key = S.tab });
-    try testing.expectEqualStrings("", h.query());
+    h.key(.tab, .{});
+    try h.expectQuery("");
     h.typeText("~/gibt-es-nicht");
     try testing.expectEqual(@as(usize, 0), h.palette.resultCount());
     h.clear();
@@ -328,9 +350,9 @@ test "the emoji row answers its names and opens the picker" {
     try testing.expectEqual(@as(usize, 1), h.palette.resultCount());
     h.enter();
     try testing.expect(h.palette.showingEmoji());
-    try testing.expectEqualStrings("", h.query());
+    try h.expectQuery("");
     try testing.expect(h.fake.nextActivation() == null);
-    h.key(.backspace);
+    h.key(.backspace, .{});
     try testing.expect(!h.palette.showingEmoji());
 }
 
@@ -355,8 +377,8 @@ test "a typed path opens the file and can be revealed" {
     defer std.Io.Dir.cwd().deleteTree(testing.io, "/private" ++ dir) catch {};
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = dir ++ "/notiz.txt", .data = "zugriff" });
     h.typeText(dir ++ "/notiz.txt");
-    try testing.expect(h.t.hasText("notiz.txt"));
-    h.chord(.{ .key = S.enter, .cmd = true });
+    try testing.expect(try h.o.hasText("notiz.txt"));
+    h.key(.enter, .{ .cmd = true });
     try testing.expectEqualStrings(dir ++ "/notiz.txt", h.fake.nextActivation().?.reveal_path);
     h.enter();
     try testing.expectEqualStrings(dir ++ "/notiz.txt", h.fake.nextActivation().?.open_path);
@@ -373,9 +395,9 @@ test "an escaped path opens the file it names" {
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = file, .data = "zugriff" });
     h.typeText(dir ++ "/Application\\ Support/Bild\\ \\(1\\).png");
     // The row shows the path the text names, not the text.
-    try testing.expect(h.t.hasText("Bild (1).png"));
-    try testing.expect(h.t.hasText(file));
-    h.chord(.{ .key = S.enter, .cmd = true });
+    try testing.expect(try h.o.hasText("Bild (1).png"));
+    try testing.expect(try h.o.hasText(file));
+    h.key(.enter, .{ .cmd = true });
     try testing.expectEqualStrings(file, h.fake.nextActivation().?.reveal_path);
     h.enter();
     try testing.expectEqualStrings(file, h.fake.nextActivation().?.open_path);
@@ -397,7 +419,7 @@ test "a pasted path opens the file, quoted or as file URL, with its line break" 
     }) |clip| {
         h.clear();
         h.paste(clip);
-        try testing.expect(h.t.hasText(file));
+        try testing.expect(try h.o.hasText(file));
         // Nothing opens before ↵.
         try testing.expect(h.fake.nextActivation() == null);
         h.enter();
@@ -410,7 +432,7 @@ test "a typed web address opens the browser and cannot be revealed" {
     try h.init(&.{});
     defer h.deinit();
     h.typeText("https://example.com/zugriff");
-    h.chord(.{ .key = S.enter, .cmd = true });
+    h.key(.enter, .{ .cmd = true });
     try testing.expect(h.fake.nextActivation() == null);
     h.enter();
     try testing.expectEqualStrings("https://example.com/zugriff", h.fake.nextActivation().?.open_url);
@@ -427,7 +449,7 @@ test "a newer app list keeps the query and the selection" {
     h.typeText("zo");
     h.down();
     try testing.expect(try h.palette.setCatalog(second.items));
-    h.t.frame();
+    h.sync();
     try testing.expectEqual(@as(usize, 3), h.palette.resultCount());
     h.enter();
     try expectLaunch(h.fake.nextActivation(), "Zotero");
@@ -496,15 +518,10 @@ test "rendered icons stay and find their app after a newer list" {
     try testing.expect(h.palette.catalog.items[1].icon == null);
 }
 
-/// A 2×2 picture as a PNG file's bytes, owned by the caller.
-fn tinyPng() ![]u8 {
-    var px: [16]u8 = @splat(255);
-    return ui.png.encode(testing.allocator, .{ .bytes = &px, .width = 2, .height = 2 });
-}
-
 /// Whether a row shows `title`'s monogram instead of an icon.
-fn hasMonogram(h: *Harness, title: []const u8) bool {
-    return h.t.hasText(title[0..1]);
+fn hasMonogram(h: *Harness, title: []const u8) !bool {
+    const shown = try h.o.hasText(title[0..1]);
+    return shown;
 }
 
 test "the same app list is recognised before anything is copied" {
@@ -535,8 +552,6 @@ test "the same app list is recognised before anything is copied" {
 }
 
 test "an icon file is read when its row comes on screen" {
-    const png = try tinyPng();
-    defer testing.allocator.free(png);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -545,83 +560,101 @@ test "an icon file is read when its row comes on screen" {
     try std.Io.Dir.cwd().createDirPath(io, dir);
     defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
 
-    // Forty apps: eight rows fit the panel. Each has its icon in a file;
-    // the first carries its bytes, as the first rows of a scanned list do.
-    var items: [40]Item = undefined;
+    // Ninety apps: eight rows fit the panel. Each has its icon in a file but
+    // the first, which carries its bytes, as the first rows of a scanned list
+    // do: its file is not even there.
+    var items: [90]Item = undefined;
     for (&items, 0..) |*it, i| {
         const file = try a.print("{s}/{d}.png", .{ dir, i });
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = png });
+        if (i > 0) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = file, .data = tiny_png });
         it.* = app(try a.print("App {d:0>2}", .{i}));
-        it.icon = .{ .path = file, .png = if (i == 0) png else null };
+        it.icon = .{ .path = file, .png = if (i == 0) tiny_png else null };
     }
     defer for (items) |it| testing.allocator.free(it.action.launch_application);
     var h: Harness = undefined;
     try h.init(&items);
     defer h.deinit();
+    const kept = &h.o.view.icons;
+    try testing.expectEqual(@as(usize, 0), kept.count());
 
-    // The rows nanoui built have read their files, the others have not.
-    const shown = h.palette.icon_files.count();
-    try testing.expect(shown >= 7 and shown < 20);
-    try testing.expect(!hasMonogram(&h, "App 00"));
-    try testing.expect(h.palette.icon_files.map.contains(items[1].icon.?.path));
-    try testing.expect(!h.palette.icon_files.map.contains(items[0].icon.?.path));
-    try testing.expect(!h.palette.icon_files.map.contains(items[39].icon.?.path));
+    // The rows on screen have their pictures, the others are not read. The
+    // files' bytes are gone once the pictures are made.
+    try testing.expect(!try hasMonogram(&h, "App 00"));
+    const shown = kept.count();
+    try testing.expectEqual(@as(usize, 8), shown);
+    for (items[0..shown]) |it| try testing.expect(kept.map.contains(it.icon.?.path));
+    try testing.expectEqual(@as(usize, 0), h.palette.icon_files.count());
     // A file that goes while its row is on screen: the row keeps its picture.
     try std.Io.Dir.cwd().deleteFile(io, items[1].icon.?.path);
-    h.t.frame();
-    try testing.expect(!hasMonogram(&h, "App 01"));
-    try testing.expect(h.palette.icon_files.count() <= shown);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = items[1].icon.?.path, .data = png });
+    try testing.expect(!try hasMonogram(&h, "App 01"));
+    try testing.expectEqual(shown, kept.count());
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = items[1].icon.?.path, .data = tiny_png });
 
     // Further down, more files are read; a search reads its hits'.
     for (0..20) |_| h.down();
-    try testing.expect(h.palette.icon_files.count() > shown);
-    try testing.expect(!h.palette.icon_files.map.contains(items[39].icon.?.path));
+    try h.frame();
+    try testing.expect(kept.count() > shown);
+    try testing.expect(kept.map.contains(items[20].icon.?.path));
+    try testing.expect(!kept.map.contains(items[39].icon.?.path));
     h.typeText("39");
     try testing.expectEqual(@as(usize, 1), h.palette.resultCount());
-    try testing.expect(h.palette.icon_files.map.contains(items[39].icon.?.path));
-    try testing.expect(!hasMonogram(&h, "App 39"));
+    try testing.expect(!try hasMonogram(&h, "App 39"));
+    try testing.expect(kept.map.contains(items[39].icon.?.path));
+
+    // Seen from top to bottom, the oldest go; the ones in view are there.
+    h.clear();
+    for (1..items.len) |i| {
+        h.down();
+        if (i % 8 == 0) try h.frame();
+        try testing.expect(kept.count() <= IconCache.open_max);
+    }
+    try testing.expect(!try hasMonogram(&h, "App 89"));
+    for (items[items.len - 7 ..]) |it| try testing.expect(kept.map.contains(it.icon.?.path));
+    try testing.expect(!kept.map.contains(items[1].icon.?.path));
+    try testing.expectEqual(@as(usize, 0), h.palette.icon_files.count());
 
     // Closed, the palette keeps a few; unloaded, none.
+    try h.close();
+    try testing.expectEqual(@as(usize, IconCache.closed_kept), kept.count());
     try h.reopenAfter(1);
-    try testing.expect(h.palette.icon_files.count() <= 16 + 15);
+    try testing.expect(!try hasMonogram(&h, "App 00"));
+    try testing.expect(kept.count() <= IconCache.closed_kept + shown);
     h.palette.unloaded();
-    try testing.expectEqual(@as(usize, 0), h.palette.icon_files.count());
+    h.o.view.onUnloaded();
+    try testing.expectEqual(@as(usize, 0), kept.count() + h.palette.icon_files.count());
     for (h.fake.take()) |e| try testing.expect(e != .icons_lost);
 }
 
 test "an icon whose file is gone falls back to the monogram and asks for a new one" {
-    const png = try tinyPng();
-    defer testing.allocator.free(png);
     const apps = Apps.init(&.{ "Arc", "Zed" });
     defer apps.deinit();
     var buf: [64]u8 = undefined;
     const file = try std.mem.print(&buf, "/tmp/zugriff-lost-icon-{d}.png", .{std.c.getpid()});
     apps.items[0].icon = .{ .path = "/tmp/zugriff-no-such-icon.png" };
     apps.items[1].icon = .{ .path = file };
-    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = file, .data = png });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = file, .data = tiny_png });
     defer std.Io.Dir.cwd().deleteFile(testing.io, file) catch {};
     var h: Harness = undefined;
     try h.init(apps.items);
     defer h.deinit();
 
-    try testing.expect(hasMonogram(&h, "Arc") and !hasMonogram(&h, "Zed"));
+    try testing.expect(try hasMonogram(&h, "Arc") and !try hasMonogram(&h, "Zed"));
+    try testing.expectEqual(@as(usize, 1), h.o.view.icons.count());
+    // Asked once: the second frame did not ask again.
     var lost: usize = 0;
     for (h.fake.take()) |e| {
         if (e == .icons_lost) lost += 1;
     }
-    try testing.expect(lost >= 1);
+    try testing.expectEqual(@as(usize, 1), lost);
     const pending = try h.palette.pendingIcons(testing.allocator);
     defer testing.allocator.free(pending);
     try testing.expectEqual(@as(usize, 1), pending.len);
     try testing.expectEqualStrings("/Applications/Arc.app", pending[0]);
-    // Asked once: the next frames do not ask again.
-    h.t.frame();
+    try h.frame();
     for (h.fake.take()) |e| try testing.expect(e != .icons_lost);
     // The new icon arrives and replaces the monogram.
     try testing.expect(try h.palette.setIcon("/Applications/Arc.app", .{ .path = file }));
-    h.t.frame();
-    try testing.expect(!hasMonogram(&h, "Arc"));
+    try testing.expect(!try hasMonogram(&h, "Arc"));
 }
 
 test "a rendered icon keeps its bytes only in the first rows" {
@@ -650,9 +683,9 @@ test "a typed task copies its result in three formats" {
     h.typeText("(1.299 + 89,90) × 3");
     h.enter();
     try testing.expectEqualStrings("4.166,70", h.fake.nextCopy().?);
-    h.chord(.{ .key = S.enter, .alt = true });
+    h.key(.enter, .{ .alt = true });
     try testing.expectEqualStrings("4166.70", h.fake.nextCopy().?);
-    h.chord(.{ .key = S.enter, .shift = true });
+    h.key(.enter, .{ .shift = true });
     try testing.expectEqualStrings("(1.299 + 89,90) × 3 = 4.166,70", h.fake.nextCopy().?);
 }
 
@@ -661,14 +694,14 @@ test "a pasted task offers the other percent readings" {
     try h.init(&.{});
     defer h.deinit();
     h.paste("Netto 1.299,00 € zzgl. 19 % MwSt.");
-    try testing.expectEqualStrings("Netto 1.299,00 € zzgl. 19 % MwSt.", h.query());
+    try h.expectQuery("Netto 1.299,00 € zzgl. 19 % MwSt.");
     h.enter();
     try testing.expectEqualStrings("1.545,81 €", h.fake.nextCopy().?);
     h.down();
     h.enter();
     try testing.expectEqualStrings("246,81 €", h.fake.nextCopy().?);
     h.down();
-    h.chord(.{ .key = S.enter, .shift = true });
+    h.key(.enter, .{ .shift = true });
     try testing.expectEqualStrings("1.299,00 € / 1,19 ≈ 1.091,60 €", h.fake.nextCopy().?);
 }
 
@@ -678,10 +711,10 @@ test "an unfinished task copies nothing" {
     defer h.deinit();
     h.typeText("(1.299 + 89,90) ×");
     h.enter();
-    h.chord(.{ .key = S.enter, .alt = true });
+    h.key(.enter, .{ .alt = true });
     try testing.expect(h.fake.nextCopy() == null);
     try testing.expect(h.fake.beeps >= 1);
-    try testing.expect(h.t.containsText("es fehlt eine Zahl nach ×"));
+    try testing.expect(try h.o.containsText("es fehlt eine Zahl nach ×"));
 }
 
 test "a search term still searches apps" {
@@ -702,35 +735,16 @@ test "reopening shortly shows the last calculation" {
     defer h.deinit();
     h.typeText("12 * 3");
     try h.reopenAfter(10);
-    try testing.expectEqualStrings("12 * 3", h.query());
-    try testing.expect(h.t.containsText("Letzte Rechnung"));
+    try h.expectQuery("12 * 3");
+    try testing.expect(try h.o.containsText("Letzte Rechnung"));
     h.enter();
     try testing.expectEqualStrings("36", h.fake.nextCopy().?);
     // The whole task is selected: typing replaces it.
     h.typeText("5");
-    try testing.expectEqualStrings("5", h.query());
+    try h.expectQuery("5");
     h.typeText(" + 5");
     try h.reopenAfter(91);
-    try testing.expectEqualStrings("", h.query());
-}
-
-test "the glyph atlas starts small and still holds the palette's text" {
-    const apps: Apps = .init(&.{ "Safari", "System Settings", "Xcode" });
-    defer apps.deinit();
-    var h: Harness = undefined;
-    try h.init(apps.items);
-    defer h.deinit();
-    h.t.frame();
-    try testing.expectEqual(@as(u32, 1024), h.t.text.atlas.size);
-    try testing.expect(h.t.containsText("Safari"));
-    // The emoji grid and the help add their text; nothing makes it grow.
-    h.typeText(":");
-    h.t.frame();
-    h.clear();
-    h.typeText("?");
-    h.t.frame();
-    try testing.expectEqual(@as(u32, 1024), h.t.text.atlas.size);
-    try testing.expect(h.t.text.atlas.sprites.count() > 0);
+    try h.expectQuery("");
 }
 
 test "a large calculation's memory goes back with the next query" {
@@ -739,11 +753,11 @@ test "a large calculation's memory goes back with the next query" {
     defer h.deinit();
     // 30 103 digits: a third of a megabyte to work them out.
     h.typeText("2^100000");
-    try testing.expect(h.t.containsText("10³⁰¹⁰²"));
+    try testing.expect(try h.o.containsText("10³⁰¹⁰²"));
     try testing.expect(h.palette.calc.arena.queryCapacity() > 256 * 1024);
     h.clear();
     h.typeText("1+1");
-    try testing.expect(h.t.containsText("2"));
+    try testing.expect(try h.o.containsText("2"));
     try testing.expect(h.palette.calc.arena.queryCapacity() <= 96 * 1024);
 }
 
@@ -753,14 +767,14 @@ test "the history copies and edits earlier tasks" {
     defer h.deinit();
     h.typeText("(1.299 + 89,90) × 3");
     try h.reopenAfter(600);
-    try testing.expectEqualStrings("", h.query());
+    try h.expectQuery("");
     h.typeText("=");
     try testing.expectEqual(@as(usize, 1), h.palette.hitOffset());
-    try testing.expect(h.t.hasText("Verlauf"));
+    try testing.expect(try h.o.hasText("Verlauf"));
     h.enter();
     try testing.expectEqualStrings("4.166,70", h.fake.nextCopy().?);
-    h.chord(.{ .key = S.enter, .cmd = true });
-    try testing.expectEqualStrings("(1.299 + 89,90) × 3", h.query());
+    h.key(.enter, .{ .cmd = true });
+    try h.expectQuery("(1.299 + 89,90) × 3");
 }
 
 test "pasted lines add up and copy as a table" {
@@ -768,14 +782,14 @@ test "pasted lines add up and copy as a table" {
     try h.init(&.{});
     defer h.deinit();
     h.paste("Hotel 3 × 129,00\nBahn 2 × 89,90\n\nEssen 146,35\nTaxi 38,50 − 10 %\n");
-    try testing.expect(h.t.hasText("4 Zeilen"));
-    try testing.expect(h.t.hasText("Summe"));
+    try testing.expect(try h.o.hasText("4 Zeilen"));
+    try testing.expect(try h.o.hasText("Summe"));
     h.enter();
     try testing.expectEqualStrings("747,80", h.fake.nextCopy().?);
     h.up();
     h.enter();
     try testing.expectEqualStrings("34,65", h.fake.nextCopy().?);
-    h.chord(.{ .key = S.enter, .shift = true });
+    h.key(.enter, .{ .shift = true });
     try testing.expectEqualStrings(
         "Hotel 3 × 129,00\t387,00\nBahn 2 × 89,90\t179,80\nEssen 146,35\t146,35\n" ++
             "Taxi 38,50 − 10 %\t34,65\nSumme\t747,80",
@@ -783,7 +797,7 @@ test "pasted lines add up and copy as a table" {
     );
     // Typing dissolves the block instead of editing its preview.
     h.typeText("7");
-    try testing.expectEqualStrings("7", h.query());
+    try h.expectQuery("7");
     try testing.expectEqual(@as(usize, 0), h.palette.hitOffset());
 }
 
@@ -792,9 +806,37 @@ test "the result card fits the palette" {
     try h.init(&.{});
     defer h.deinit();
     h.typeText("(1.299 + 89,90) × 3");
-    const result = h.t.findText("4.166,70") orelse return error.NoResult;
-    try testing.expect(result.y > theme.header_height);
-    try testing.expect(result.y + result.h < 420 - theme.footer_height);
-    const format = h.t.findText("mit Aufgabe") orelse return error.NoFormats;
-    try testing.expect(format.y + format.h < 420 - theme.footer_height);
+    const result = try h.o.findText("4.166,70") orelse return error.NoResult;
+    try testing.expect(result.origin.y > theme.header_height);
+    try testing.expect(result.origin.y + result.size.height < 420 - theme.footer_height);
+    const format = try h.o.findText("mit Aufgabe") orelse return error.NoFormats;
+    try testing.expect(format.origin.y + format.size.height < 420 - theme.footer_height);
+}
+
+test "the field follows the query and the query its edits" {
+    var h: Harness = undefined;
+    try h.init(&.{});
+    defer h.deinit();
+    const editor = h.o.view.header.editor;
+    const nobody: ?objc.Object = null;
+    const block = "Hotel 3\nTaxi 4";
+    h.paste(block);
+    try h.expectQuery("Hotel 3 ⏎ Taxi 4");
+    // One line replaces the block instead of joining its preview.
+    h.paste("5 + 5");
+    try h.expectQuery("5 + 5");
+    try testing.expect(try h.o.hasText("10"));
+    inline for (.{ "deleteWordBackward:", "deleteToBeginningOfLine:", "deleteBackward:" }) |edit| {
+        h.paste(block);
+        try testing.expect(h.palette.calc.sheet != null);
+        objc.msg(void, editor, edit, .{nobody});
+        try h.expectQuery("");
+        try testing.expect(h.palette.calc.sheet == null);
+    }
+    // Emptied right after the text typed ahead came into the field.
+    try h.palette.typeAhead("zed");
+    h.sync();
+    try h.expectQuery("zed");
+    h.clear();
+    try h.expectQuery("");
 }

@@ -585,10 +585,9 @@ pub const Rows = struct {
         const icons = &r.owner.icons;
         const picture = icons.find(path) orelse made: {
             const png = p.iconPng(at) orelse return null;
-            const picture = icons.add(path, png) catch return null;
             // The picture has a copy of the file's bytes.
-            p.icon_files.trim(0);
-            break :made picture;
+            defer p.icon_files.trim(0);
+            break :made icons.add(path, png) catch return null;
         };
         return switch (picture) {
             .image => |image| image,

@@ -17,13 +17,13 @@ test {
     _ = @import("help_seen.zig");
     _ = @import("mac/objc.zig");
     _ = @import("mac/app.zig");
+    _ = @import("mac/clipboard.zig");
     _ = @import("mac/apps.zig");
     _ = @import("mac/plist.zig");
     _ = @import("mac/icons.zig");
     _ = @import("mac/hotkey.zig");
     _ = @import("mac/launch.zig");
     _ = @import("mac/panel.zig");
-    _ = @import("mac/appkit_panel.zig");
     _ = @import("mac/insert.zig");
     _ = @import("mac/catcher.zig");
     _ = @import("mac/intelligence.zig");
@@ -33,7 +33,6 @@ test {
     _ = @import("ui/palette.zig");
     _ = @import("ui/calc_view.zig");
     _ = @import("ui/emoji_view.zig");
-    _ = @import("ui/glyphs.zig");
     _ = @import("ui/icon_files.zig");
     _ = @import("ui/tests_palette.zig");
     _ = @import("ui/tests_emoji.zig");
@@ -51,6 +50,7 @@ test {
     _ = @import("ui/appkit/palette_view.zig");
     _ = @import("ui/appkit/offscreen.zig");
     _ = @import("messages.zig");
+    _ = @import("agent.zig");
     _ = @import("daemon.zig");
     _ = @import("logging.zig");
     _ = @import("main.zig");

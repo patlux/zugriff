@@ -1,6 +1,6 @@
 //! Log lines with when and who: the local time to the millisecond, the
 //! process's role (`agent`, `daemon`, `ui`) and pid, and the time since the
-//! process started, before nanoui's usual `info(scope): message`:
+//! process started, before the usual `info(scope): message`:
 //!
 //!     16:45:12.345 ui 51570 +86ms info(zugriff): panel configured
 //!

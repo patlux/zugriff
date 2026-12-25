@@ -7,9 +7,9 @@ commands and its numbers are in `README.md`.
 
 ## Platform
 
-Native macOS desktop app for Apple Silicon, tested on macOS 27. Zig 0.17 on nanoui (Metal and
-AppKit), resident as an accessory agent without a Dock icon, started by a launch agent. No web
-wrapper, no other platforms.
+Native macOS desktop app for Apple Silicon, tested on macOS 27. Zig 0.17 on AppKit, resident as
+an accessory agent without a Dock icon, started by a launch agent. No web wrapper, no other
+platforms.
 
 ## Users
 

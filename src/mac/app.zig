@@ -241,8 +241,6 @@ test "the app belongs to the main thread" {
     try testing.expectEqual(@as(?anyerror, error.NotMainThread), failure);
 }
 
-test "what has no caller yet is compiled" {
+test "what makes a sound is only compiled" {
     _ = &App.beep;
-    // The clipboard's own tests come along until the agent uses it.
-    _ = @import("clipboard.zig");
 }

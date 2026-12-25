@@ -1,14 +1,11 @@
 const std = @import("std");
 
-const manifest = @import("build.zig.zon");
-
 /// The one place the version is written.
-const version = manifest.version;
+const version = @import("build.zig.zon").version;
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const nanoui = nanouiModule(b, target, optimize);
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", version);
@@ -18,7 +15,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "nanoui", .module = nanoui }},
     }) });
     exe.root_module.addOptions("build_options", options);
     linkFrameworks(exe.root_module);
@@ -29,19 +25,19 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run Zugriff (GUI test host only; see AGENTS.md)").dependOn(&run.step);
 
-    // Core, platform helpers and the palette, rendered offscreen with
-    // ui.Tester: no window, no hotkey, no key events to other apps.
+    // Core, platform helpers and the palette, driven and drawn offscreen
+    // (`ui/appkit/offscreen.zig`): nothing on screen, no hot key, no key
+    // events to other apps.
     const tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/tests.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "nanoui", .module = nanoui }},
     }) });
     tests.root_module.addOptions("build_options", options);
     linkFrameworks(tests.root_module);
     dropUnusedDylibs(tests);
-    const test_step = b.step("test", "Run the tests (offscreen, no window)");
+    const test_step = b.step("test", "Run the tests (offscreen, nothing on screen)");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
     // The palette's states as pictures, rendered offscreen.
@@ -50,7 +46,6 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "nanoui", .module = nanoui }},
     }) });
     shots.root_module.addOptions("build_options", options);
     linkFrameworks(shots.root_module);
@@ -66,65 +61,18 @@ pub fn build(b: *std.Build) void {
     b.step("shots", "Render the palette's states to zig-out/shots (offscreen)").dependOn(&install_shots.step);
 }
 
-/// nanoui's sources as one module of our binaries, with the frameworks its
-/// own `build.zig` links.
-///
-/// nanoui 0.14.4's module (`dependency.module("nanoui")`) is two: the app
-/// compiles the parts it calls, and a static library `libnanoui-rt.a`,
-/// compiled from the same sources, makes the app, the windows and the
-/// frames. Both hold their own copy of nanoui's globals. A surface is
-/// listed in the library's copy; a frame the app asks for (`Window.redraw`,
-/// `Surface.resizeInTransaction`) runs in the app's copy and queues its
-/// ticks and wakes there, where they find no surface and are dropped. The
-/// surface then waits for them for ever: the frame never comes, the checks
-/// on the display link stop, and a closed window's surface (20 KB) is never
-/// freed. One copy has neither problem, and the binary is smaller.
-///
-/// `in_rt` is the option nanoui's build sets for its library: its code then
-/// calls itself instead of the library. After a nanoui update, check its
-/// `build.zig` for new options and frameworks.
-fn nanouiModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
-    const dependency = b.dependency("nanoui", .{ .target = target, .optimize = optimize });
-    const options = b.addOptions();
-    options.addOption(bool, "portable", false);
-    options.addOption(bool, "in_rt", true);
-    options.addOption([]const u8, "version", nanoui_version);
-    const m = b.createModule(.{
-        .root_source_file = dependency.path("src/nanoui.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    m.addOptions("build_options", options);
+/// AppKit and what lies below it for the palette, Carbon for the hot keys
+/// and the secure-input check, ApplicationServices for the Accessibility
+/// check, and the Objective-C runtime (`mac/objc.zig`).
+fn linkFrameworks(m: *std.Build.Module) void {
     for ([_][]const u8{
-        "AppKit",     "WebKit",  "Metal",                  "QuartzCore", "CoreText", "CoreGraphics", "CoreFoundation",
-        "Foundation", "ImageIO", "UniformTypeIdentifiers", "CoreVideo",
+        "AppKit", "Foundation", "QuartzCore", "CoreGraphics", "CoreFoundation", "Carbon", "ApplicationServices",
     }) |framework| m.linkFramework(framework, .{});
     m.linkSystemLibrary("objc", .{});
-    return m;
 }
 
-/// The pinned nanoui's version, from its package hash (`nanoui-0.14.4-…`).
-const nanoui_version = blk: {
-    const hash = manifest.dependencies.nanoui.hash;
-    var parts = std.mem.splitScalar(u8, hash, '-');
-    _ = parts.next();
-    break :blk parts.next().?;
-};
-
-/// Carbon for the hot keys and the secure-input check, ApplicationServices
-/// for the Accessibility check and the synthetic ⌘V. nanoui links AppKit.
-fn linkFrameworks(m: *std.Build.Module) void {
-    m.linkFramework("Carbon", .{});
-    m.linkFramework("ApplicationServices", .{});
-}
-
-/// nanoui links every framework it can use, WebKit for its web view among
-/// them. The palette has no web view, and WebKit alone makes dyld load 35
-/// more images at every start (JavaScriptCore, WebCore, …). Drop each
-/// framework no symbol is imported from; the ones nanoui reaches only
-/// through the Objective-C runtime (Foundation, UniformTypeIdentifiers)
-/// come with AppKit anyway.
+/// Drops each framework no symbol is imported from. QuartzCore, reached only
+/// through the Objective-C runtime (`CATransaction`), comes with AppKit.
 fn dropUnusedDylibs(c: *std.Build.Step.Compile) void {
     c.dead_strip_dylibs = true;
 }

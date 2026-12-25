@@ -1,5 +1,5 @@
-//! The help (`?`, `help`, `hilfe`), driven like the panel is and rendered
-//! offscreen with ui.Tester.
+//! The help (`?`, `help`, `hilfe`), driven as the panel drives it and drawn
+//! offscreen (`appkit/offscreen.zig`).
 const std = @import("std");
 const testing = std.testing;
 const build_options = @import("build_options");
@@ -27,16 +27,16 @@ test "a question mark lists the topics with their examples" {
     try testing.expect(h.palette.help.showing);
     try testing.expectEqual(@as(usize, 0), h.palette.resultCount());
     for (help_view.topics(.de, .de)) |t| {
-        try testing.expect(h.t.hasText(t.title));
-        try testing.expect(h.t.hasText(t.example));
+        try testing.expect(try h.o.hasText(t.title));
+        try testing.expect(try h.o.hasText(t.example));
     }
-    try testing.expect(h.t.hasText("Hilfe · 7 Themen · Version " ++ build_options.version));
-    try testing.expect(h.t.hasText("↵ Ausprobieren"));
+    try testing.expect(try h.o.hasText("Hilfe · 7 Themen · Version " ++ build_options.version));
+    try testing.expect(try h.o.hasText("↵ Ausprobieren"));
     // All seven rows fit above the footer, no scrolling.
-    const last = h.t.findText("Tasten") orelse return error.NoRow;
-    try testing.expect(last.y + last.h < 420 - theme.footer_height);
+    const last = try h.o.findText("Tasten") orelse return error.NoRow;
+    try testing.expect(last.origin.y + last.size.height < 420 - theme.footer_height);
     // ⌫ goes back to the apps.
-    h.key(.backspace);
+    h.key(.backspace, .{});
     try testing.expect(!h.palette.help.showing);
     try testing.expectEqual(@as(usize, 2), h.palette.resultCount());
 }
@@ -48,16 +48,16 @@ test "enter tries the example and the footer names where it came from" {
     h.typeText("?");
     try selectTopic(&h, "Rechnen");
     h.enter();
-    try testing.expectEqualStrings("1.299 € + 19 %", h.query());
+    try h.expectQuery("1.299 € + 19 %");
     try testing.expect(!h.palette.help.showing);
-    try testing.expect(h.t.hasText("1.545,81 €"));
-    try testing.expect(h.t.containsText("· aus der Hilfe"));
+    try testing.expect(try h.o.hasText("1.545,81 €"));
+    try testing.expect(try h.o.containsText("· aus der Hilfe"));
     h.enter();
     try testing.expectEqualStrings("1.545,81 €", h.fake.nextCopy().?);
     // Changing the task drops the origin.
     h.typeText(" + 1");
-    try testing.expect(h.t.hasText("1.546,81 €"));
-    try testing.expect(!h.t.containsText("aus der Hilfe"));
+    try testing.expect(try h.o.hasText("1.546,81 €"));
+    try testing.expect(!try h.o.containsText("aus der Hilfe"));
 }
 
 test "the examples do what their topic says" {
@@ -69,8 +69,8 @@ test "the examples do what their topic says" {
 
     h.typeText("?");
     h.enter();
-    try testing.expectEqualStrings("saf", h.query());
-    try testing.expect(h.t.containsText("aus der Hilfe"));
+    try h.expectQuery("saf");
+    try testing.expect(try h.o.containsText("aus der Hilfe"));
     h.enter();
     try testing.expectEqualStrings("/Applications/Safari.app", h.fake.nextActivation().?.launch_application);
 
@@ -86,7 +86,7 @@ test "the examples do what their topic says" {
     try selectTopic(&h, "Emoji einfügen");
     h.enter();
     try testing.expect(h.palette.showingEmoji());
-    try testing.expectEqualStrings("herz", h.query());
+    try h.expectQuery("herz");
 }
 
 test "the keys topic has nothing to try" {
@@ -95,9 +95,9 @@ test "the keys topic has nothing to try" {
     defer h.deinit();
     h.typeText("?");
     try selectTopic(&h, "Tasten");
-    try testing.expect(!h.t.hasText("↵ Ausprobieren"));
+    try testing.expect(!try h.o.hasText("↵ Ausprobieren"));
     h.enter();
-    try testing.expectEqualStrings("?", h.query());
+    try h.expectQuery("?");
     try testing.expect(h.fake.beeps >= 1);
 }
 
@@ -121,10 +121,10 @@ test "help and hilfe bring the help row first, other words do not" {
     }
     h.typeText("help");
     try testing.expectEqual(@as(usize, 2), h.palette.resultCount());
-    try testing.expect(h.t.hasText("↵ Hilfe öffnen"));
+    try testing.expect(try h.o.hasText("↵ Hilfe öffnen"));
     h.enter();
     try testing.expect(h.fake.nextActivation() == null);
-    try testing.expectEqualStrings("?", h.query());
+    try h.expectQuery("?");
     try testing.expect(h.palette.help.showing);
 }
 
@@ -135,10 +135,10 @@ test "a question mark elsewhere is not the help" {
     h.typeText(":?");
     try testing.expect(h.palette.showingEmoji());
     try testing.expect(!h.palette.help.showing);
-    h.key(.escape);
+    h.key(.escape, .{});
     _ = h.fake.take();
     try h.palette.reset();
-    h.t.frame();
+    h.sync();
     h.typeText("12 * 4?");
     try testing.expect(!h.palette.help.showing);
     h.enter();
@@ -151,14 +151,13 @@ test "the empty search hints at the help, a click opens it" {
     var h: Harness = undefined;
     try h.init(apps.items);
     defer h.deinit();
-    h.t.frame();
-    const hint = h.t.findText("Hilfe") orelse return error.NoHint;
-    try testing.expect(hint.y < theme.header_height);
+    const hint = try h.o.findText("Hilfe") orelse return error.NoHint;
+    try testing.expect(hint.origin.y < theme.header_height);
     h.typeText("z");
-    try testing.expect(!h.t.hasText("Hilfe"));
+    try testing.expect(!try h.o.hasText("Hilfe"));
     h.clear();
-    try h.t.clickText("Hilfe");
-    try testing.expectEqualStrings("?", h.query());
+    try h.o.clickText("Hilfe");
+    try h.expectQuery("?");
     try testing.expect(h.palette.help.showing);
 }
 
@@ -170,13 +169,11 @@ test "the footer tip shows until the help was opened once" {
     defer h.deinit();
     const tip = "Tipp: ? zeigt, was Zugriff kann";
     // Unknown until the agent read the marker: no tip.
-    h.t.frame();
-    try testing.expect(!h.t.hasText(tip));
+    try testing.expect(!try h.o.hasText(tip));
     h.palette.setHelpSeen(false);
-    h.t.frame();
-    try testing.expect(h.t.hasText(tip));
+    try testing.expect(try h.o.hasText(tip));
     h.typeText("z");
-    try testing.expect(!h.t.hasText(tip));
+    try testing.expect(!try h.o.hasText(tip));
     h.clear();
     h.typeText("?");
     var seen: usize = 0;
@@ -185,13 +182,13 @@ test "the footer tip shows until the help was opened once" {
     };
     try testing.expectEqual(@as(usize, 1), seen);
     h.clear();
-    try testing.expect(!h.t.hasText(tip));
+    try testing.expect(!try h.o.hasText(tip));
     // Opening it again tells nobody; a late answer from disk changes nothing.
     h.palette.setHelpSeen(false);
     h.typeText("?");
     for (h.fake.take()) |e| try testing.expect(e != .help_seen);
     h.clear();
-    try testing.expect(!h.t.hasText(tip));
+    try testing.expect(!try h.o.hasText(tip));
 }
 
 test "the footer keeps its place with and without the tip" {
@@ -200,11 +197,9 @@ test "the footer keeps its place with and without the tip" {
     var h: Harness = undefined;
     try h.init(apps.items);
     defer h.deinit();
-    h.t.frame();
-    const count = h.t.findText("1 App") orelse return error.NoCount;
+    const count = try h.o.findText("1 App") orelse return error.NoCount;
     h.palette.setHelpSeen(false);
-    h.t.frame();
-    const tip = h.t.findText("Tipp: ? zeigt, was Zugriff kann") orelse return error.NoTip;
-    try testing.expectEqual(count.y, tip.y);
-    try testing.expectEqual(count.h, tip.h);
+    const tip = try h.o.findText("Tipp: ? zeigt, was Zugriff kann") orelse return error.NoTip;
+    try testing.expectEqual(count.origin.y, tip.origin.y);
+    try testing.expectEqual(count.size.height, tip.size.height);
 }

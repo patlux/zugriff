@@ -6,7 +6,6 @@
 //! these surfaces paint over that blur with a fixed transparency. Text does
 //! not: it owns its contrast.
 const std = @import("std");
-const theme = @This();
 
 /// An sRGB colour, each part from 0 to 1, not premultiplied.
 pub const Color = struct {
@@ -78,42 +77,3 @@ test "a colour reads its bytes and keeps them at another opacity" {
     try std.testing.expectEqual(Color{ .r = 1, .g = 128.0 / 255.0, .b = 0 }, c);
     try std.testing.expectEqual(Color{ .r = 1, .g = 128.0 / 255.0, .b = 0, .a = 0.25 }, c.alpha(0.5).alpha(0.5));
 }
-
-// nanoui: the same colours for the views it still draws. From here to the
-// end everything goes with it.
-
-const ui = @import("nanoui").ui;
-
-/// `c` as nanoui takes it.
-pub fn nanouiColor(c: Color) ui.Color {
-    return .{ .r = c.r, .g = c.g, .b = c.b, .a = c.a };
-}
-
-/// The palette's colours by the same names, as nanoui takes them.
-pub const nanoui_colors = struct {
-    pub const background = nanouiColor(theme.background);
-    pub const surface = nanouiColor(theme.surface);
-    pub const border = nanouiColor(theme.border);
-    pub const text = nanouiColor(theme.text);
-    pub const muted = nanouiColor(theme.muted);
-    pub const placeholder = nanouiColor(theme.placeholder);
-    pub const accent = nanouiColor(theme.accent);
-    pub const selection = nanouiColor(theme.selection);
-    pub const selection_overlay = nanouiColor(theme.selection_overlay);
-    pub const accent_border = nanouiColor(theme.accent_border);
-};
-
-/// The window's theme: nanoui's widgets in these colours, and a clear
-/// root, so the palette's own background is the only one over the blur.
-pub const window: ui.Theme = blk: {
-    var t = ui.Theme.dark_theme;
-    t.background = nanouiColor(Color.transparent);
-    t.surface = nanoui_colors.surface;
-    t.surface_hover = nanoui_colors.selection;
-    t.text = nanoui_colors.text;
-    t.muted = nanoui_colors.muted;
-    t.border = nanoui_colors.border;
-    t.accent = nanoui_colors.accent;
-    t.accent_text = nanouiColor(Color.hex(0x101116));
-    break :blk t;
-};

@@ -7,9 +7,9 @@ display under the pointer. Type a few letters and press Return to open an app,
 calculate a task or insert an emoji. The app you were working in keeps its
 focus, and nothing leaves your Mac.
 
-Zugriff is a single 2.7 MB binary written in Zig 0.17 on
-[nanoui](https://github.com/justrach/nanoui). It runs as a background agent
-without a Dock icon and speaks English and German.
+Zugriff is a single 2.7 MB binary written in Zig 0.17 on AppKit, without other
+dependencies. It runs as a background agent without a Dock icon and speaks
+English and German.
 
 <table>
   <tr>
@@ -184,7 +184,9 @@ agent with `ProcessType` set to `Interactive` (see [Start at login](#start-at-lo
 
 Measured in December 2026 with the changes after Zugriff 0.3.0 (ReleaseSafe) on
 a MacBook Pro with M2 Max, macOS 27.2.1 and the built-in display at 120 Hz,
-with 165 apps installed. Every value is the median of 10 to 16 runs.
+with 165 apps installed. Every value is the median of 10 to 16 runs. The
+values are from before the palette was drawn with AppKit views and will be
+measured again.
 
 **Opening:** the time from the show command (the hot key or `zugriff show`)
 until the first frame with the text cursor reaches the window server. The
@@ -211,9 +213,9 @@ Activity Monitor shows as *Memory*.
 With the emoji picker open it is 51 MB; the first picker of a process takes
 64 MB until it closes.
 
-Most of the memory of an open palette is the window's Metal surfaces, the
-glyph atlas and AppKit itself. The `process` mode frees all of it and pays for
-that with the start of a new process at the next hot key.
+An open palette holds AppKit, the panel and what the views draw into. The
+`process` mode frees all of it and pays for that with the start of a new
+process at the next hot key.
 
 **Under load:** the main thread, which takes the hot key and draws the
 palette, runs at the quality of service for user interaction, as the main
@@ -233,9 +235,6 @@ than under load, probably because idle cores run at a lower clock.
 **Start:** the panel and the hot keys come first; the app scan, the icons and
 the emoji preferences load in the background after that. The palette is ready
 for the hot key 125–140 ms after launch.
-
-The first start of a newly built or copied binary takes about 0.7 s longer
-once: Metal compiles the shaders and caches them for later starts.
 
 **Size:** 2.7 MB for the ReleaseSafe binary (arm64), including the emoji table
 with German and English names and every text in both languages.
@@ -376,8 +375,9 @@ make verify                   # changesets, build, zig fmt, tests (Debug, Releas
 mise x -- zig build shots     # the palette's states as PNG in zig-out/shots/de and /en, offscreen
 ```
 
-The tests render the palette offscreen with nanoui's `ui.Tester`. They open no
-window, register no hot key and touch neither the clipboard nor the icon cache.
+The tests drive and draw the palette offscreen (`src/ui/appkit/offscreen.zig`).
+Nothing comes on screen, and they register no hot key and touch neither the
+clipboard nor the icon cache.
 The real agent takes the global hot keys and can post `⌘V` to other apps, so
 try changes with their own `HOME` or on a separate test Mac.
 
@@ -394,9 +394,12 @@ Every commit carries a changeset; the flow and releases are in
 
 ```text
 src/core/        Search, catalog, emoji table and calculator, without platform code
-src/mac/         App discovery, icons, launching, hot keys, panel, inserting (AppKit/Carbon)
-src/ui/          Palette, calculator, emoji and help views on nanoui, theme, emoji pictures;
+src/mac/         App discovery, icons, launching, hot keys, panel, inserting (AppKit/Carbon);
+                 objc.zig is the bridge to Objective-C
+src/ui/          Palette, calculator, emoji picker and help without a toolkit, theme;
                  texts.zig holds every text of the palette in German and English
+src/ui/appkit/   The views that draw them and take keys and clicks; offscreen.zig drives them
+                 for the tests and the pictures
 src/agent.zig    Resident agent: window and hot keys first, content in the background
 src/daemon.zig   Daemon for --unload-mode process: hot keys and socket, starts the UI process
 src/control.zig  Unix socket for show, hide, toggle, emoji, status and quit
@@ -414,12 +417,11 @@ Rust version:
 - Calculator: its own evaluator with exact fractions replaces fend-core. The
   Rust version's calculator tests pass unchanged; where fend was approximate,
   the result here is exact (`log 1000` is `3`, not `≈ 3`).
-- Emoji pictures: nanoui draws text in one colour, so Core Text renders each
-  visible emoji once into a colour picture (`src/ui/glyphs.zig`).
+- Interface: AppKit views (`src/ui/appkit/`) instead of GPUI's.
 - Emoji with the mouse: right-click and long press open the skin tones.
 - Languages: English and German; the Rust version speaks German only.
 - Size: 2.7 MB instead of about 12 MB.
-- Apple Intelligence: `src/mac/intelligence.zig` replaces six private AppKit
+- Apple Intelligence: `src/mac/intelligence.zig` replaces seven private AppKit
   methods with empty ones before the start, and only when their signature is
   the expected one.
 

@@ -155,8 +155,8 @@ pub const Canvas = struct {
         c.line(glyph, rect(r.origin.x, baseline, r.size.width, 0), .{ .font = font, .alignment = .center });
     }
 
-    /// The magnifying glass, `side` points square: a ring and a handle, as
-    /// `assets/search.svg` draws them on 16 units.
+    /// The magnifying glass, `side` points square: a ring and a handle,
+    /// drawn on 16 units.
     pub fn searchIcon(c: Canvas, x: f64, y: f64, side: f64, paint: Paint) void {
         c.set(paint);
         const unit = side / 16;

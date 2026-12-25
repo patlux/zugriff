@@ -9,8 +9,7 @@
 //! It knows no toolkit: the views hand it keys (`handleKey`,
 //! `handleCharShortcut`), the field's text (`setUserQuery`, `preparePaste`)
 //! and clicks, and draw what the models (`headerLabel`, `footerModel`, …)
-//! say. Models put their strings into the arena they are given. nanoui's
-//! view at the end of the file does the same until AppKit's replace it.
+//! say. Models put their strings into the arena they are given.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const core = @import("../core.zig");
@@ -19,29 +18,14 @@ const calc_view = @import("calc_view.zig");
 const emoji_view = @import("emoji_view.zig");
 const help_view = @import("help_view.zig");
 const texts = @import("texts.zig");
-const Glyphs = @import("glyphs.zig").Glyphs;
 const IconFiles = @import("icon_files.zig").IconFiles;
 const QueryBuffer = @import("query_buffer.zig").QueryBuffer;
 
-/// Emoji pictures cached while the palette is open (16 KB each): at most
-/// `glyphs_max`, trimmed to `glyphs_kept`; `glyphs_kept_closed` stay while
-/// it is closed. A dropped one costs about 0,15 ms to draw again.
-const glyphs_max = 256;
-const glyphs_kept = 192;
-const glyphs_kept_closed = 96;
 /// The app list holds the PNG bytes of its first rows itself, so the rows a
-/// show lists draw without reading a file: eight fit the panel, and nanoui
-/// builds up to fifteen (a new window's first frame takes the panel's whole
-/// height for the list's, plus four rows of overscan). Whoever makes the
-/// list reads them (`mac/icons.zig`, `preload`).
+/// show lists draw without reading a file: eight fit the panel, and as many
+/// again are the next ones down. Whoever makes the list reads them
+/// (`mac/icons.zig`, `preload`).
 pub const icons_in_memory = 16;
-/// Icon files read for the rows further down (a few KB each): at most
-/// `icon_files_max`, trimmed to `icon_files_kept`; `icon_files_kept_closed`
-/// stay while the palette is closed, for a calculation that comes back
-/// with the rows it had.
-const icon_files_max = 64;
-const icon_files_kept = 48;
-const icon_files_kept_closed = 16;
 const Action = core.Action;
 const Item = core.Item;
 const Catalog = core.Catalog;
@@ -169,17 +153,10 @@ pub const Palette = struct {
     calc: calc_view.Calculator,
     emoji: emoji_view.Picker = .{},
     help: help_view.State = .{},
-    /// Colour emoji, drawn once each.
-    glyphs: Glyphs,
-    /// The icon files of the rows on screen.
+    /// The bytes of an icon's file, on their way to the view (`iconPng`).
     icon_files: IconFiles,
     /// For the strings of one frame's direct target detection.
     scratch: std.heap.ArenaAllocator,
-    /// What nanoui's text field edits, and the query's generation it shows.
-    nanoui_query: ui.TextBuffer = .{},
-    nanoui_generation: u64 = 0,
-
-    pub const view = nanouiView;
 
     pub fn init(gpa: Allocator, io: std.Io, home: ?[]const u8, locale: core.Locale, host: Host) Palette {
         var p: Palette = .{
@@ -192,7 +169,6 @@ pub const Palette = struct {
             .placeholder = texts.of(locale.language).search_placeholder,
             .catalog = .empty(gpa),
             .calc = .init(gpa, locale),
-            .glyphs = .init(gpa),
             .icon_files = .init(gpa, io),
             .scratch = .init(gpa),
         };
@@ -201,7 +177,6 @@ pub const Palette = struct {
     }
 
     pub fn deinit(p: *Palette) void {
-        p.nanoui_query.deinit();
         p.query.deinit(p.gpa);
         p.seen.deinit(p.gpa);
         p.freeBlock();
@@ -210,7 +185,6 @@ pub const Palette = struct {
         p.gpa.free(p.results);
         p.calc.deinit();
         p.emoji.deinit(p.gpa);
-        p.glyphs.deinit();
         p.icon_files.deinit();
         p.scratch.deinit();
         p.* = undefined;
@@ -360,17 +334,14 @@ pub const Palette = struct {
         _ = try p.handleKey(k, if (k == .enter) m else .{});
     }
 
-    /// The panel was closed to free memory; its window and caches go.
+    /// The panel is freed with its view and the pictures the view kept: so
+    /// is what was read for it.
     pub fn unloaded(p: *Palette) void {
-        p.glyphs.trim(0);
         p.icon_files.trim(0);
     }
 
     /// The panel is closing. A result on screen goes into the history.
     pub fn closed(p: *Palette, now_ms: i64) !void {
-        // The emoji the next open shows first are among the recent ones.
-        p.glyphs.trim(glyphs_kept_closed);
-        p.icon_files.trim(icon_files_kept_closed);
         try p.calc.closed(now_ms);
     }
 
@@ -386,13 +357,6 @@ pub const Palette = struct {
 
     pub const showEmoji = emoji_view.showFromHotkey;
     pub const showingEmoji = emoji_view.showing;
-
-    /// Whether the next frame is the emoji grid with none of its pictures
-    /// made yet: the first time, and after an unload. Rendering a screen of
-    /// them takes about 15 ms.
-    pub fn emojiPicturesMissing(p: *const Palette) bool {
-        return p.showingEmoji() and p.glyphs.count() == 0;
-    }
     pub const setEmojiPrefs = emoji_view.setPrefs;
     pub const setInsertSupport = emoji_view.setSupport;
     /// Whether the help was ever opened, read by the agent in the background.
@@ -1167,364 +1131,4 @@ test "the list scrolls once, and only as far as the selected row needs" {
     try testing.expectEqual(@as(?f32, theme.row_height), p.takeReveal(0, view_h));
     _ = try p.handleKey(.up, .{});
     try testing.expectEqual(@as(?f32, theme.row_height), p.takeReveal(2 * theme.row_height, view_h));
-}
-
-// nanoui: the view and the input until AppKit's views replace them. From
-// here to the end, with `Palette.view` and the fields `nanoui_…`,
-// everything goes with it.
-
-const nanoui = @import("nanoui");
-const ui = nanoui.ui;
-const objc = nanoui.objc;
-const S = ui.Shortcut;
-const colors = theme.nanoui_colors;
-
-const search_icon = @embedFile("assets/search.svg");
-
-/// The picture atlas starts at 512² (1 MB) instead of nanoui's 2048²
-/// (16 MB); nanoui doubles it when one frame needs more, as the emoji grid
-/// does. Set before the window's first picture is packed, also in a window
-/// made again after an unload. Decoded copies beyond 4 MB are dropped; they
-/// come back on demand.
-fn limitPictures(c: *ui.Context) void {
-    const im = &c.text.images;
-    if (im.generation != 0) return;
-    im.side = 512;
-    im.limits.decoded_bytes = 4 * 1024 * 1024;
-}
-
-/// The glyph atlas's side. nanoui starts it at 2048² (an R8 texture of
-/// 4 MB) so that no app ever grows it at its start; the palette's text fills
-/// a sixth of 1024² (the app list) or less (the emoji grid). nanoui doubles
-/// it when a frame needs more.
-const glyph_atlas_side: u32 = 1024;
-
-/// Makes the glyph atlas `glyph_atlas_side` large while it holds no glyph:
-/// at a window's first frame, also in a window made again after an unload.
-/// The glyphs' coordinates are fractions of the side at the time they are
-/// drawn into it, so the atlas must be empty.
-fn limitGlyphAtlas(c: *ui.Context) void {
-    const a = &c.text.atlas;
-    if (a.size <= glyph_atlas_side or a.sprites.count() > 0 or a.symbols.count() > 0) return;
-    const side: objc.NSUInteger = glyph_atlas_side;
-    const desc = objc.msg(
-        objc.Object,
-        objc.class("MTLTextureDescriptor"),
-        "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-        .{ @as(objc.NSUInteger, 10), side, side, objc.NO }, // R8Unorm, as nanoui's
-    );
-    const texture = objc.msg(?objc.Object, a.device, "newTextureWithDescriptor:", .{desc}) orelse return;
-    objc.release(a.texture);
-    a.texture = texture;
-    a.size = glyph_atlas_side;
-    a.reset();
-}
-
-fn nanouiView(p: *Palette, c: *ui.Context) void {
-    build(p, c) catch |e| std.log.err("Palette: {t}", .{e});
-}
-
-fn build(p: *Palette, c: *ui.Context) !void {
-    // Between frames: nanoui painted the last one, this one draws nothing yet.
-    if (p.glyphs.count() > glyphs_max) p.glyphs.trim(glyphs_kept);
-    if (p.icon_files.count() > icon_files_max) p.icon_files.trim(icon_files_kept);
-    limitPictures(c);
-    limitGlyphAtlas(c);
-    try keys(p, c);
-    const root = ui.div(c).column().sizeFull().bg(colors.background);
-    defer root.end();
-    try header(p, c);
-    try body(p, c);
-    footer(p, c);
-}
-
-/// Offered key combinations and plain keys, before the field sees them.
-fn keys(p: *Palette, c: *ui.Context) !void {
-    if (c.input.shortcut) |s| {
-        if (try shortcut(p, c, s)) {
-            _ = c.shortcut(s);
-            return;
-        }
-    }
-    // Keys as tests and other hosts without an input method send them.
-    if (c.input.key) |plain| if (std.meta.stringToEnum(Key, @tagName(plain))) |k| {
-        if (try p.handleKey(k, modsOf(c.input))) {
-            c.input.key = null;
-            c.changed = true;
-        }
-    };
-    try ops(p, c);
-    // Typing dissolves a pasted block instead of editing its preview.
-    if (p.block != null and types(c)) _ = p.dissolveBlock();
-}
-
-/// The modifiers of nanoui's input or of one of its shortcuts.
-fn modsOf(from: anytype) Mods {
-    return .{ .cmd = from.cmd, .ctrl = from.ctrl, .alt = from.alt, .shift = from.shift };
-}
-
-fn shortcut(p: *Palette, c: *ui.Context, s: S) !bool {
-    const m = modsOf(s);
-    const k: Key = switch (s.key) {
-        S.escape => .escape,
-        S.enter => .enter,
-        S.tab => .tab,
-        S.up => .up,
-        S.down => .down,
-        S.left => .left,
-        S.right => .right,
-        else => {
-            if (s.key != 'v' or !m.are(.{ .cmd = true })) return p.handleCharShortcut(s.key, m);
-            try paste(p, c);
-            return true;
-        },
-    };
-    return p.handleKey(k, m);
-}
-
-/// The input method's commands that are the palette's keys.
-fn ops(p: *Palette, c: *ui.Context) !void {
-    if (c.input.ops.len == 0) return;
-    var kept: std.ArrayList(ui.TextOp) = .empty;
-    var changed = false;
-    for (c.input.ops) |op| {
-        const taken = switch (op) {
-            .command => |cmd| switch (cmd) {
-                .insert_newline, .insert_line_break => try p.handleKey(.enter, .{ .shift = c.input.shift }),
-                .move_left => try p.handleKey(.left, .{}),
-                .move_right => try p.handleKey(.right, .{}),
-                .delete_backward => try p.handleKey(.backspace, .{}),
-                .delete_forward,
-                .delete_word_backward,
-                .delete_word_forward,
-                .delete_to_line_start,
-                .delete_to_line_end,
-                => try p.handleKey(.delete, .{}),
-                else => false,
-            },
-            else => false,
-        };
-        if (taken) changed = true else try kept.append(c.alloc(), op);
-    }
-    if (changed) {
-        c.input.ops = kept.items;
-        c.changed = true;
-    }
-}
-
-fn types(c: *ui.Context) bool {
-    if (c.input.chars.len > 0) return true;
-    for (c.input.ops) |op| if (op == .insert or op == .set_marked) return true;
-    return false;
-}
-
-/// ⌘V: one line goes into the field at the caret, as if it was typed.
-fn paste(p: *Palette, c: *ui.Context) !void {
-    const raw = p.host.clipboard(p.host.ctx, p.gpa) orelse return;
-    defer p.gpa.free(raw);
-    switch (try p.preparePaste(raw)) {
-        .none, .block_set => {},
-        .insert_line => |line| {
-            defer p.gpa.free(line);
-            const op = try c.alloc().alloc(ui.TextOp, 1);
-            op[0] = .{ .insert = try c.alloc().dupe(u8, line) };
-            c.input.ops = op;
-        },
-    }
-}
-
-fn header(p: *Palette, c: *ui.Context) !void {
-    const bar = ui.div(c).row().wFull().h(theme.header_height).px(16).gap(12).itemsCenter().bg(colors.surface);
-    {
-        defer bar.end();
-        _ = ui.svg(c, .{ .key = "zugriff.search", .bytes = search_icon, .size = 18, .color = colors.muted });
-        if (p.headerLabel(c.alloc())) |label| {
-            const chip = ui.div(c).px(8).py(3).rounded(6).bg(colors.selection_overlay);
-            defer chip.end();
-            ui.text(c, label, .{ .size = 13, .color = colors.accent });
-        }
-        showQuery(p, c);
-        ui.key(c, "zugriff.query");
-        _ = ui.textField(c, &p.nanoui_query, .{
-            .placeholder = p.placeholder,
-            .placeholder_color = colors.placeholder,
-            .color = colors.text,
-            .caret_color = colors.accent,
-            .size = 18,
-            .width = .fill,
-            .bare = true,
-        });
-        // The user's edit, or a query nobody searched yet (`typeAhead`).
-        const shown = p.nanoui_query.text();
-        if (!std.mem.eql(u8, shown, p.text()) or !std.mem.eql(u8, shown, p.seen.items)) {
-            try p.setUserQuery(shown);
-            c.changed = true;
-        }
-        if (help_view.showsHint(p)) help_view.hint(p, c);
-    }
-    ui.div(c).wFull().h(1).bg(colors.border).end();
-}
-
-/// Brings nanoui's field to the query after the palette changed it.
-fn showQuery(p: *Palette, c: *ui.Context) void {
-    const q = &p.query;
-    if (q.generation == p.nanoui_generation) return;
-    p.nanoui_generation = q.generation;
-    const field = &p.nanoui_query;
-    field.set(q.text());
-    if (q.selection) |r| field.want_selection = .{ r.start, r.end };
-    // Asking for the keyboard costs nanoui a second pass over the view.
-    if (q.focused and (c.focus == 0 or c.focus != field.last_id)) field.focus();
-}
-
-fn body(p: *Palette, c: *ui.Context) !void {
-    const box = ui.div(c).column().wFull().grow().clip();
-    defer box.end();
-    switch (p.screen()) {
-        .emoji => emoji_view.body(p, c),
-        .help => help_view.body(p, c),
-        .calculator => try calc_view.body(p, c),
-        .hits => hitList(p, c),
-        .empty => emptyState(c, p.emptyStateModel(c.alloc())),
-    }
-}
-
-/// The app hits, virtualized: only the rows in view are built.
-pub fn hitList(p: *Palette, c: *ui.Context) void {
-    const list_id = c.peekId(null);
-    const offset = c.scroll.get(list_id) orelse 0;
-    const view_h = if (c.rects.get(list_id)) |r| r.h else 4 * theme.row_height;
-    var rows = ui.list(c, .{
-        .count = p.results.len,
-        .row_height = theme.row_height,
-        .scroll_to = p.takeReveal(offset, view_h),
-    });
-    while (rows.next()) |i| hitRow(p, c, i);
-    rows.end();
-}
-
-fn hitRow(p: *Palette, c: *ui.Context, index: usize) void {
-    const at = p.results[index].index;
-    const it = p.visibleCatalog().items[at];
-    const selected = p.selected == index + p.hitOffset();
-    const row = ui.div(c).row().wFull().h(theme.row_height).px(16).gap(12).itemsCenter().control();
-    defer row.end();
-    if (selected) _ = row.bg(colors.selection) else _ = row.hover(colors.surface);
-    if (row.clicked()) p.activateHit(index);
-    switch (it.action) {
-        .open_help => help_view.symbolTile(c, help_view.query, true),
-        .open_emoji_picker => commandTile(p, c, emoji_command_glyph),
-        else => iconTile(p, c, at, it),
-    }
-    {
-        const col = ui.div(c).column().grow().minW(0).gap(1);
-        defer col.end();
-        ui.text(c, it.title, .{ .size = 14.5, .line_height = 18, .color = colors.text, .truncate = .ellipsis });
-        ui.text(c, it.subtitle, .{ .size = 11, .line_height = 14, .color = colors.muted, .truncate = .ellipsis });
-    }
-    if (selected) selectionBar(c, 16, 11);
-}
-
-/// The app's icon, or its monogram while it has none. `at` is the
-/// item's place in the catalog on screen.
-fn iconTile(p: *Palette, c: *ui.Context, at: usize, it: Item) void {
-    const png = p.iconPng(at) orelse return monogram(c, it.title);
-    const box = ui.div(c).size(theme.row_icon_size, theme.row_icon_size).center();
-    defer box.end();
-    // An unreadable PNG falls back to the monogram.
-    if (ui.image(
-        c,
-        .{
-            .key = it.icon.?.path,
-            .bytes = png,
-            .box = .{ .w = theme.row_icon_size, .h = theme.row_icon_size },
-            .radius = 0,
-        },
-    )) return;
-    monogramText(c, it.title);
-}
-
-pub fn emptyState(c: *ui.Context, m: EmptyStateModel) void {
-    const box = ui.div(c).column().sizeFull().center().gap(4);
-    defer box.end();
-    ui.text(c, m.title, .{ .size = 14, .color = colors.text });
-    ui.text(c, m.detail, .{ .size = 12, .color = colors.muted });
-}
-
-fn footer(p: *Palette, c: *ui.Context) void {
-    ui.div(c).wFull().h(1).bg(colors.border).end();
-    const bar = ui.div(c).row().wFull().h(theme.footer_height).px(16).gap(12)
-        .itemsCenter().justifyBetween().bg(colors.surface);
-    defer bar.end();
-    const m = p.footerModel(c.alloc());
-    switch (m.label) {
-        .text => |l| ui.text(
-            c,
-            l.str,
-            .{ .size = 11, .color = theme.nanouiColor(l.color), .truncate = .ellipsis },
-        ),
-        .emoji => |e| {
-            const preview = ui.div(c).row().gap(6).itemsCenter().minW(0).grow().clip();
-            defer preview.end();
-            p.glyphs.draw(c, e.glyph, 16);
-            ui.text(c, e.name, .{ .size = 11, .color = colors.text });
-            ui.text(c, e.shortcodes, .{ .size = 11, .color = colors.placeholder, .truncate = .ellipsis });
-        },
-    }
-    const row = ui.div(c).row().gap(14).itemsCenter();
-    defer row.end();
-    for (m.hints) |h| ui.text(c, h, .{ .size = 11, .color = colors.muted });
-}
-
-/// The 2-point accent bar at the left edge of a selected row; `pad_x` is
-/// the row's own padding, which an absolute child starts after.
-pub fn selectionBar(c: *ui.Context, pad_x: f32, inset: f32) void {
-    ui.div(c).absolute().offset(-pad_x, inset).w(2).h(theme.row_height - 2 * inset).rounded(1).bg(colors.accent).end();
-}
-
-pub fn commandTile(p: *Palette, c: *ui.Context, glyph: []const u8) void {
-    const tile = ui.div(c).size(theme.row_icon_size, theme.row_icon_size).rounded(7).bg(colors.surface).center();
-    defer tile.end();
-    p.glyphs.draw(c, glyph, 18);
-}
-
-fn monogram(c: *ui.Context, title: []const u8) void {
-    const tile = ui.div(c).size(theme.row_icon_size, theme.row_icon_size).rounded(7)
-        .bg(theme.nanouiColor(monogramTint(title))).center();
-    defer tile.end();
-    monogramText(c, title);
-}
-
-fn monogramText(c: *ui.Context, title: []const u8) void {
-    ui.text(c, monogramLetter(title), .{ .size = 13, .weight = .semibold, .color = colors.text });
-}
-
-test "nanoui's field follows the query and the query its edits" {
-    var h: tests_palette.Harness = undefined;
-    try h.init(&.{});
-    defer h.deinit();
-    const blocks = "Hotel 3\nTaxi 4";
-    h.paste(blocks);
-    try testing.expectEqualStrings("Hotel 3 ⏎ Taxi 4", h.palette.nanoui_query.text());
-    // One line replaces the block instead of joining its preview.
-    h.paste("5 + 5");
-    try testing.expectEqualStrings("5 + 5", h.query());
-    try testing.expectEqualStrings("5 + 5", h.palette.nanoui_query.text());
-    try testing.expect(h.t.hasText("10"));
-    for ([_][]const ui.TextOp{
-        &.{.{ .command = .delete_word_backward }},
-        &.{ .{ .command = .select_all }, .{ .command = .cut } },
-        &.{.{ .command = .delete_backward }},
-    }) |edit| {
-        h.paste(blocks);
-        try testing.expect(h.palette.calc.sheet != null);
-        h.t.textOps(edit);
-        try testing.expectEqualStrings("", h.query());
-        try testing.expectEqualStrings("", h.palette.nanoui_query.text());
-        try testing.expect(h.palette.calc.sheet == null);
-    }
-    // Emptied in the frame that shows the text typed ahead.
-    try h.palette.typeAhead("zed");
-    h.t.textOps(&.{ .{ .command = .select_all }, .{ .command = .delete_backward } });
-    try testing.expectEqualStrings(h.query(), h.palette.nanoui_query.text());
 }

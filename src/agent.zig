@@ -9,23 +9,23 @@
 //! starts: no hot keys, a private socket, and it ends instead.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const nanoui = @import("nanoui");
 const build_options = @import("build_options");
 const core = @import("core.zig");
 const ui_palette = @import("ui/palette.zig");
-const theme = @import("ui/theme.zig");
 const control = @import("control.zig");
 const messages = @import("messages.zig");
 const app_scan = @import("app_scan.zig");
 const emoji_prefs = @import("emoji_prefs.zig");
 const help_seen = @import("help_seen.zig");
 const sync = @import("sync.zig");
+const App = @import("mac/app.zig").App;
 const apps = @import("mac/apps.zig");
+const clipboard = @import("mac/clipboard.zig");
 const icons = @import("mac/icons.zig");
 const hotkey = @import("mac/hotkey.zig");
 const insert = @import("mac/insert.zig");
 const launch = @import("mac/launch.zig");
-const panel = @import("mac/panel.zig");
+const Panel = @import("mac/panel.zig").Panel;
 const catcher = @import("mac/catcher.zig");
 const intelligence = @import("mac/intelligence.zig");
 const priority = @import("mac/priority.zig");
@@ -76,7 +76,7 @@ const rescan_gap_ms = 2000;
 
 const View = enum { apps, emoji };
 
-/// Events the palette emitted during a frame, done after it.
+/// Events the palette emitted during a key or a click, done after it.
 const Deferred = union(enum) {
     dismiss,
     activate: core.Action,
@@ -91,10 +91,10 @@ pub const Agent = struct {
     gpa: Allocator,
     io: std.Io,
     home: ?[]const u8,
-    app: *nanoui.App,
+    app: *App,
     settings: Settings = .{},
     /// The panel; null while unloaded (`--unload-after`).
-    window: ?*nanoui.Window = null,
+    panel: ?*Panel = null,
     /// When the hidden panel may be closed (`nowMs`).
     unload_due_ms: i64 = 0,
     /// When the last show began (`nowUs`), until the panel has the keys.
@@ -152,10 +152,7 @@ pub const Agent = struct {
         // Before the threads start: they keep the default class.
         priority.interactive("Main Thread");
         intelligence.optOut();
-        const app = try nanoui.App.create(
-            init,
-            .{ .name = "Zugriff", .quit_on_last_window_closed = false, .activation = .accessory },
-        );
+        const app: *App = try .create(gpa, .accessory);
         defer app.destroy();
         log.info("App angelegt", .{});
         // The first show asks for the Accessibility permission; ask now, aside.
@@ -173,18 +170,19 @@ pub const Agent = struct {
         defer agent.palette.deinit();
         defer agent.shutdown();
 
-        // Window and hot keys first.
-        _ = try agent.openWindow();
+        // Panel and hot keys first.
+        const made = try agent.openPanel();
         log.info("Fenster angelegt", .{});
-        if (!app.flags.hidden) {
-            if (settings.hotkeys) registerHotkeys(settings, agent, togglePressed, emojiPressed);
-            agent.server = try control.Server.bind(
-                io,
-                socket,
-                .{ .ctx = agent, .command = commandFromSocket, .status = status },
-            );
-            try agent.server.?.spawn();
-        }
+        if (settings.hotkeys) registerHotkeys(settings, agent, togglePressed, emojiPressed);
+        agent.server = try control.Server.bind(
+            io,
+            socket,
+            .{ .ctx = agent, .command = commandFromSocket, .status = status },
+        );
+        try agent.server.?.spawn();
+        // Reachable now: AppKit loads its text input here, so the first show
+        // need not. A UI process shows at once, which does the same.
+        if (settings.then == null) made.prepare();
         // Content next, off the main thread.
         agent.watcher = .init(gpa);
         agent.scanner = .{ .ctx = agent, .scan = scan, .deliver = delivered };
@@ -207,13 +205,16 @@ pub const Agent = struct {
             const t = try std.Thread.spawn(.{}, loadPrefs, .{ agent, prefs_file });
             t.detach();
         }
-        try app.run();
+        app.run();
         log.info("Zugriff beendet", .{});
     }
 
     /// After the run loop: background work ends, the last preferences are
     /// written, the clipboard gets its old items back and the socket goes.
     fn shutdown(a: *Agent) void {
+        // Before the palette it shows.
+        if (a.panel) |p| p.close();
+        a.panel = null;
         if (a.scanning) {
             a.scanner.stop();
             a.watcher.deinit();
@@ -237,33 +238,36 @@ pub const Agent = struct {
     }
 
     /// The panel, made if it was unloaded.
-    fn openWindow(a: *Agent) !*nanoui.Window {
-        if (a.window) |w| return w;
-        const w = try a.app.newWindow(panel.options(
-            .init(&a.palette, Palette.view),
-            theme.window,
-            a,
-            keyChanged,
-            windowClosed,
-        ));
-        panel.configure(w);
-        a.window = w;
-        return w;
+    fn openPanel(a: *Agent) !*Panel {
+        if (a.panel) |p| return p;
+        const p: *Panel = try .create(a.gpa, &a.palette, .{ .ctx = a, .on_key = keyChanged, .on_close = windowClosed });
+        a.panel = p;
+        return p;
     }
 
-    /// nanoui frees the window after this; the next show makes a new one.
-    fn windowClosed(ctx: *anyopaque, w: *nanoui.Window) void {
+    /// Something other than `Panel.close` closed the window, which nothing
+    /// here does. The next show makes a new panel; this one is freed once
+    /// AppKit is done with it.
+    fn windowClosed(ctx: *anyopaque) void {
         const a: *Agent = @ptrCast(@alignCast(ctx));
-        if (a.window == w) a.window = null;
+        const p = a.panel orelse return;
+        a.panel = null;
+        if (a.visible) a.wentAway("Fenster geschlossen");
+        App.soon(p, freePanel);
+    }
+
+    fn freePanel(ctx: ?*anyopaque) callconv(.c) void {
+        const p: *Panel = @ptrCast(@alignCast(ctx.?));
+        p.close();
     }
 
     fn redraw(a: *Agent) void {
-        if (a.window) |w| w.redraw();
+        if (a.panel) |p| p.redraw();
     }
 
     fn focused(a: *Agent) bool {
-        const w = a.window orelse return false;
-        return a.visible and w.isFocused();
+        const p = a.panel orelse return false;
+        return a.visible and p.isFocused();
     }
 
     /// With `--unload-after`: closes the panel once it has stayed hidden
@@ -276,7 +280,7 @@ pub const Agent = struct {
             .window => log.info("Ruhezeit beginnt: Fenster wird in {d} s entladen", .{s}),
             .process => log.info("Ruhezeit beginnt: UI-Prozess endet in {d} s", .{s}),
         }
-        nanoui.App.after(ms, a, unloadIfIdle);
+        App.after(ms, a, unloadIfIdle);
     }
 
     fn unloadIfIdle(ctx: ?*anyopaque) callconv(.c) void {
@@ -286,9 +290,10 @@ pub const Agent = struct {
             log.info("UI-Prozess beendet sich; der nächste Aufruf startet ihn neu", .{});
             return a.app.quit();
         }
-        const w = a.window orelse return;
+        const p = a.panel orelse return;
         a.palette.unloaded();
-        w.close();
+        a.panel = null;
+        p.close();
         log.info("Palette entladen; der nächste Aufruf legt sie neu an", .{});
     }
 
@@ -369,7 +374,7 @@ pub const Agent = struct {
         a.commands_mutex.lock();
         a.commands.append(a.gpa, c) catch |e| log.warn("Befehl {t} verworfen: {t}", .{ c, e });
         a.commands_mutex.unlock();
-        _ = nanoui.App.onMain(a, drainCommands);
+        App.onMain(a, drainCommands);
     }
 
     fn drainCommands(ctx: ?*anyopaque) callconv(.c) void {
@@ -420,7 +425,7 @@ pub const Agent = struct {
         };
         ready catch |e| log.err("Palette nicht bereit: {t}", .{e});
         // `:` opens the emoji picker from the app search too, so every show asks.
-        // Before the panel draws: its first frame shows the right note.
+        // Before the panel draws: it comes up with the right note.
         const support: InsertSupport = if (!insert.isTrusted())
             .needs_permission
         else if (insert.secureInputActive())
@@ -428,15 +433,16 @@ pub const Agent = struct {
         else
             .ready;
         a.palette.setInsertSupport(support);
-        const made = a.window == null;
+        const made = a.panel == null;
         const start_us = nowUs();
-        const w = a.openWindow() catch |e| return log.err("Palette lässt sich nicht anlegen: {t}", .{e});
+        const p = a.openPanel() catch |e| return log.err("Palette lässt sich nicht anlegen: {t}", .{e});
         if (made) {
             log.info("zeigt {t}: Fenster neu angelegt in {d} µs", .{ view, nowUs() - start_us });
         } else log.info("zeigt {t}", .{view});
         a.show_started_us = start_us;
-        panel.show(w, a.palette.emojiPicturesMissing());
+        // Before the show, which may lose the keyboard again (`keyChanged`).
         a.visible = true;
+        p.show();
         // The icons the palette shows are wanted now; later shows have them.
         if (!a.icons_wanted) {
             a.icons_wanted = true;
@@ -447,20 +453,27 @@ pub const Agent = struct {
     }
 
     fn hide(a: *Agent, why: []const u8) void {
-        if (a.visible) log.info("versteckt ({s})", .{why});
         // Only a real close counts; `zugriff hide` on a hidden palette must
         // not keep the last calculation alive.
-        if (a.visible) a.palette.closed(nowMs(a)) catch |e| log.warn("Schließen: {t}", .{e});
+        if (!a.visible) return a.scheduleUnload();
+        if (a.panel) |p| p.hide();
+        a.wentAway(why);
+    }
+
+    /// The panel is off the screen: a result goes into the history, and the
+    /// idle time begins.
+    fn wentAway(a: *Agent, why: []const u8) void {
+        log.info("versteckt ({s})", .{why});
         a.visible = false;
-        if (a.window) |w| panel.hide(w);
+        a.palette.closed(nowMs(a)) catch |e| log.warn("Schließen: {t}", .{e});
         a.scheduleUnload();
     }
 
-    /// The panel became or stopped being the key window. nanoui hides the
-    /// popover when it loses the keys (a click elsewhere); that is a close.
-    fn keyChanged(ctx: *anyopaque, w: *nanoui.Window) void {
+    /// The panel has the keyboard, or lost it (a click elsewhere) and has
+    /// hidden itself: that is a close.
+    fn keyChanged(ctx: *anyopaque, has_keyboard: bool) void {
         const a: *Agent = @ptrCast(@alignCast(ctx));
-        if (w.isFocused()) {
+        if (has_keyboard) {
             // The first time after a show: the panel is on screen and typing goes to it.
             if (a.show_started_us) |t|
                 log.info("Palette vorne mit Tastatur nach {d} ms", .{@divTrunc(nowUs() - t, 1000)});
@@ -470,15 +483,10 @@ pub const Agent = struct {
             if (a.daemon_socket) |socket| a.takeTypedAhead(socket);
             return;
         }
-        if (!a.visible) return;
-        log.info("versteckt (Fokus verloren)", .{});
-        a.palette.closed(nowMs(a)) catch |e| log.warn("Schließen: {t}", .{e});
-        a.visible = false;
-        panel.release(w);
-        a.scheduleUnload();
+        if (a.visible) a.wentAway("Fokus verloren");
     }
 
-    // The palette's events, done after the frame that emitted them.
+    // The palette's events, done after the key or click that emitted them.
 
     fn emitted(ctx: *anyopaque, e: ui_palette.Event) void {
         const a: *Agent = @ptrCast(@alignCast(ctx));
@@ -502,7 +510,7 @@ pub const Agent = struct {
         a.deferred.append(a.gpa, d) catch return;
         if (!a.deferred_scheduled) {
             a.deferred_scheduled = true;
-            nanoui.App.soon(a, runDeferred);
+            App.soon(a, runDeferred);
         }
     }
 
@@ -521,7 +529,7 @@ pub const Agent = struct {
             },
             .copy => |t| {
                 defer a.gpa.free(t);
-                nanoui.clipboard.writeText(t);
+                clipboard.writeText(t);
                 log.info("kopiert: {d} Bytes", .{t.len});
                 a.hide("kopiert");
             },
@@ -548,18 +556,18 @@ pub const Agent = struct {
     fn insertText(a: *Agent, text: []const u8) void {
         if (!insert.isTrusted()) {
             log.info("Einfügen ohne Bedienungshilfen-Erlaubnis: Emoji nur kopiert", .{});
-            return nanoui.clipboard.writeText(text);
+            return clipboard.writeText(text);
         }
         if (insert.secureInputActive()) {
             log.info("Eingabeschutz aktiv: Emoji nur kopiert", .{});
-            return nanoui.clipboard.writeText(text);
+            return clipboard.writeText(text);
         }
         if (a.staged) |old| {
             _ = old.restore();
             a.staged = null;
         }
         a.staged = insert.stage(text);
-        nanoui.App.after(paste_delay_ms, a, paste);
+        App.after(paste_delay_ms, a, paste);
     }
 
     fn paste(ctx: ?*anyopaque) callconv(.c) void {
@@ -572,7 +580,7 @@ pub const Agent = struct {
             return;
         };
         log.info("Emoji eingefügt: ⌘V gesendet", .{});
-        nanoui.App.after(restore_delay_ms, a, restorePasteboard);
+        App.after(restore_delay_ms, a, restorePasteboard);
     }
 
     fn restorePasteboard(ctx: ?*anyopaque) callconv(.c) void {
@@ -615,7 +623,7 @@ pub const Agent = struct {
         if (a.inbox) |*old| old.deinit();
         a.inbox = list;
         a.inbox_mutex.unlock();
-        _ = nanoui.App.onMain(a, takeList);
+        App.onMain(a, takeList);
     }
 
     fn takeList(ctx: ?*anyopaque) callconv(.c) void {
@@ -690,7 +698,7 @@ pub const Agent = struct {
         }
         if (a.icon_queue.items.len > 0 and !a.icon_pass_running) {
             a.icon_pass_running = true;
-            nanoui.App.after(0, a, iconBatch);
+            App.after(0, a, iconBatch);
         }
     }
 
@@ -717,7 +725,7 @@ pub const Agent = struct {
         }
         if (any) a.redraw();
         if (a.icon_queue.items.len > 0) {
-            nanoui.App.after(icon_batch_pause_ms, a, iconBatch);
+            App.after(icon_batch_pause_ms, a, iconBatch);
         } else {
             a.icon_pass_running = false;
             log.info("App-Icons geladen", .{});
@@ -734,7 +742,7 @@ pub const Agent = struct {
     fn loadPrefs(a: *Agent, file: ?[]const u8) void {
         if (file) |f| a.prefs_loaded = emoji_prefs.load(a.io, f);
         if (a.help_seen_file) |f| a.help_seen_loaded = help_seen.load(a.io, f);
-        _ = nanoui.App.onMain(a, takePrefs);
+        App.onMain(a, takePrefs);
     }
 
     fn takePrefs(ctx: ?*anyopaque) callconv(.c) void {
@@ -747,11 +755,11 @@ pub const Agent = struct {
     // The palette's host.
 
     fn readClipboard(_: *anyopaque, gpa: Allocator) ?[]u8 {
-        return nanoui.clipboard.readText(gpa) catch null;
+        return clipboard.readText(gpa) catch null;
     }
 
     fn beep(_: *anyopaque) void {
-        nanoui.shell.beep();
+        App.beep();
     }
 };
 
@@ -818,4 +826,117 @@ pub fn nowUs() i64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(i64, @intCast(ts.sec)) * std.time.us_per_s + @divTrunc(@as(i64, @intCast(ts.nsec)), std.time.ns_per_us);
+}
+
+const testing = std.testing;
+const objc = @import("mac/objc.zig");
+
+/// An agent whose panel never comes on screen: no hot key, no socket, no
+/// scan and no file.
+const Fixture = struct {
+    app: *App,
+    agent: Agent,
+
+    fn init(f: *Fixture) !void {
+        if (!objc.isMainThread()) return error.SkipZigTest;
+        f.app = try .create(testing.allocator, .prohibited);
+        const a = &f.agent;
+        a.* = .{ .gpa = testing.allocator, .io = testing.io, .home = null, .app = f.app };
+        a.palette = .init(testing.allocator, testing.io, null, .both(.de), .{
+            .ctx = a,
+            .emit = Agent.emitted,
+            .clipboard = noClipboard,
+            .now_ms = nowMs,
+            .beep = noBeep,
+        });
+        // As in the palette's tests: a loaded machine drops no result.
+        a.palette.calc.budget_ns = 5 * std.time.ns_per_s;
+    }
+
+    fn deinit(f: *Fixture) void {
+        f.agent.shutdown();
+        f.agent.palette.deinit();
+        f.app.destroy();
+        f.* = undefined;
+    }
+
+    fn noClipboard(_: *anyopaque, _: Allocator) ?[]u8 {
+        return null;
+    }
+
+    fn noBeep(_: *anyopaque) void {}
+
+    /// Runs what waits for the current event to be done.
+    fn turn(f: *Fixture) void {
+        App.soon(f.app, quit);
+        f.app.run();
+        f.app.stopping = false;
+    }
+
+    fn quit(ctx: ?*anyopaque) callconv(.c) void {
+        const app: *App = @ptrCast(@alignCast(ctx.?));
+        app.quit();
+    }
+};
+
+test "an unloaded panel is freed and the next show makes a new one" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = &f.agent;
+    const first = try a.openPanel();
+    try testing.expectEqual(first, try a.openPanel());
+    // Not while it is on screen, nor before its time.
+    a.visible = true;
+    Agent.unloadIfIdle(a);
+    try testing.expectEqual(@as(?*Panel, first), a.panel);
+    a.visible = false;
+    a.unload_due_ms = nowMs(a) + std.time.ms_per_hour;
+    Agent.unloadIfIdle(a);
+    try testing.expectEqual(@as(?*Panel, first), a.panel);
+    a.unload_due_ms = 0;
+    Agent.unloadIfIdle(a);
+    try testing.expect(a.panel == null and !a.focused());
+    // Nothing is left to unload or to draw.
+    Agent.unloadIfIdle(a);
+    a.redraw();
+    _ = try a.openPanel();
+}
+
+test "a window closed from outside is a close, and its panel is freed once" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = &f.agent;
+    try a.palette.setQuery("12 * 3");
+    const p = try a.openPanel();
+    a.visible = true;
+    // The window outlives its panel here, to be closed a second time.
+    const window = p.window;
+    objc.retain(window);
+    defer objc.release(window);
+    objc.msg(void, window, "close", .{});
+    try testing.expect(a.panel == null and !a.visible);
+    try testing.expectEqual(@as(usize, 1), a.palette.calc.history.items.len);
+    objc.msg(void, window, "close", .{});
+    const next = try a.openPanel();
+    f.turn();
+    try testing.expectEqual(@as(?*Panel, next), a.panel);
+}
+
+test "a panel that lost the keyboard is a close" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = &f.agent;
+    try a.palette.setQuery("12 * 3");
+    _ = try a.openPanel();
+    a.show_started_us = nowUs();
+    a.visible = true;
+    Agent.keyChanged(a, true);
+    try testing.expect(a.visible and a.show_started_us == null);
+    Agent.keyChanged(a, false);
+    Agent.keyChanged(a, false);
+    try testing.expect(!a.visible);
+    try testing.expectEqual(@as(usize, 1), a.palette.calc.history.items.len);
 }

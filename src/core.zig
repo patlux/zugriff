@@ -1,6 +1,6 @@
 //! The platform-independent search model: palette rows, queries, ranking,
 //! direct targets, the calculator and the emoji table. Nothing here knows
-//! macOS or nanoui.
+//! macOS.
 pub const text = @import("core/text.zig");
 const language = @import("core/language.zig");
 pub const Language = language.Language;

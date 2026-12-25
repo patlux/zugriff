@@ -1,4 +1,4 @@
-//! Zugriff — a fast native command palette for macOS, in Zig on nanoui.
+//! Zugriff — a fast native command palette for macOS, in Zig on AppKit.
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -21,7 +21,6 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const home = init.environ_map.get("HOME");
     const all_args = try init.minimal.args.toSlice(arena);
-    // nanoui's own flags (`--nanoui-snapshot=…`) belong to the agent;
     // `--language` applies to every command.
     var args: std.ArrayList([]const u8) = .empty;
     var chosen: ?Language = null;
@@ -29,7 +28,6 @@ pub fn main(init: std.process.Init) !void {
     var i: usize = 1;
     while (i < all_args.len) : (i += 1) {
         const arg = all_args[i];
-        if (std.mem.startsWith(u8, arg, "--nanoui-")) continue;
         if (!std.mem.eql(u8, arg, "--language")) {
             try args.append(arena, arg);
             continue;

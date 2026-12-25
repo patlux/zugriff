@@ -26,15 +26,15 @@ ZON = changeset.VERSION_FILE
 
 
 def manifest(version: str = "1.1.7", extra: str = "") -> str:
-    """A build.zig.zon in the shape of Zugriff's own, with a dependency carrying no version."""
+    """A build.zig.zon in the shape of Zugriff's own, plus a dependency."""
     return (
         ".{\n"
         "    .name = .zugriff,\n"
         f'    .version = "{version}",\n'
         "    .dependencies = .{\n"
-        "        .nanoui = .{\n"
-        '            .url = "git+https://example.invalid/nanoui#0000",\n'
-        '            .hash = "nanoui-0.14.4-abc",\n'
+        "        .library = .{\n"
+        '            .url = "git+https://example.invalid/library#0000",\n'
+        '            .hash = "library-0.14.4-abc",\n'
         "        },\n"
         "    },\n"
         f'    .minimum_zig_version = "0.17.1",{extra}\n'
@@ -171,7 +171,7 @@ class RepoTests(unittest.TestCase):
 
     def test_manifest_change_without_version_change_is_ordinary_work(self) -> None:
         # Pinning a new dependency touches build.zig.zon but is no release.
-        self.write(ZON, manifest().replace("nanoui-0.14.4-abc", "nanoui-0.14.5-def"))
+        self.write(ZON, manifest().replace("library-0.14.4-abc", "library-0.14.5-def"))
         self.git("add", "-A")
         with self.assertRaisesRegex(changeset.ChangesetError, "no changeset"):
             changeset.check_staged(self.root)
@@ -359,7 +359,7 @@ class RepoTests(unittest.TestCase):
         self.note()
         self.commit("change")
         changeset.release(self.root, TODAY)
-        self.write(ZON, manifest("1.1.8").replace("nanoui-0.14.4-abc", "nanoui-0.14.5-def"))
+        self.write(ZON, manifest("1.1.8").replace("library-0.14.4-abc", "library-0.14.5-def"))
         self.git("add", "-A")
         with self.assertRaisesRegex(changeset.ChangesetError, f"staged {ZON} does not match"):
             changeset.check_staged(self.root)

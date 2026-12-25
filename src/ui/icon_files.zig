@@ -2,8 +2,9 @@
 //!
 //! The app list names each icon by its file and holds the bytes only for
 //! its first rows. A row further down gets them here when it comes on
-//! screen: read once, kept for the most recently shown rows (`trim`). So
-//! about 170 apps cost a few icons' bytes instead of all of them.
+//! screen. The view makes a picture of them, which it keeps for the most
+//! recently shown rows, and lets go of the bytes (`trim`). So about 170 apps
+//! cost a few icons' memory instead of that of all.
 const std = @import("std");
 const core = @import("../core.zig");
 
@@ -60,9 +61,8 @@ pub const IconFiles = struct {
         return png;
     }
 
-    /// Keeps the `keep` most recently asked-for files and frees the rest.
-    /// nanoui reads a picture's bytes when it paints the frame, so call this
-    /// between frames, never while one is being built.
+    /// Keeps the `keep` most recently asked-for files and frees the rest:
+    /// nobody may still read what `bytes` returned for them.
     pub fn trim(f: *IconFiles, keep: usize) void {
         const n = f.map.count();
         if (n <= keep) return;
