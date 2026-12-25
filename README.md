@@ -7,7 +7,7 @@ display under the pointer. Type a few letters and press Return to open an app,
 calculate a task or insert an emoji. The app you were working in keeps its
 focus, and nothing leaves your Mac.
 
-Zugriff is a single 2.7 MB binary written in Zig 0.17 on AppKit, without other
+Zugriff is a single 1.8 MB binary written in Zig 0.17 on AppKit, without other
 dependencies. It runs as a background agent without a Dock icon and speaks
 English and German.
 
@@ -29,10 +29,10 @@ translucent, with the desktop blurred behind it.</sub>
 
 | | |
 | --- | --- |
-| Opening after the hot key | 8–10 ms (default), about 90 ms with `--unload-mode process` |
-| Memory | 25 MB idle, 45 MB while open; 9–11 MB idle with `--unload-mode process` |
-| Start | ready for the hot key about 130 ms after launch |
-| Binary | 2.7 MB, nothing to install besides it |
+| Opening after the hot key | 5–10 ms (default), about 80 ms with `--unload-mode process` |
+| Memory | 18–19 MB idle, 23 MB while open; 8–10 MB idle with `--unload-mode process` |
+| Start | ready for the hot key about 105 ms after launch |
+| Binary | 1.8 MB, nothing to install besides it |
 | Languages | English and German, following macOS |
 | Network | none: no account, no telemetry |
 
@@ -162,31 +162,33 @@ frames. `--unload-after <seconds>` frees memory after that much idle time, in
 one of two ways (`--unload-mode`):
 
 - `window` (default): the hidden window is closed and made again on the next
-  hot key. The query, the last calculation and the emoji history stay.
+  hot key. The query, the last calculation and the emoji history stay. This
+  saves next to nothing: a hidden palette takes 19 MB either way.
 - `process`: a small daemon keeps only the hot keys and the socket, and starts
   the palette as a separate process that ends itself after the idle time.
   Keys you type while that process starts are caught and handed over: text,
   and `↵`, `esc`, `⇥`, `↑` and `↓` in the order you pressed them. So you can
   press the hot key, type `saf` and Return before the palette is on screen,
   and Safari opens.
+  Known issue: when the palette closes in this mode, the app in front often gets
+  the keyboard back only after you click into it.
 
 ```sh
 zugriff run --unload-after 60
 zugriff run --unload-after 60 --unload-mode process
 ```
 
-On a Mac that is often busy, use `window`. It makes only the window again,
-inside the running agent. `process` must start a new process at the hot key,
-and that takes longer when the CPU and the disk have other work. Also start the
-agent with `ProcessType` set to `Interactive` (see [Start at login](#start-at-login)).
+On a Mac that is often busy, do not use `process`. It must start a new process
+at the hot key, and that takes longer when the CPU and the disk have other work.
+Also start the agent with `ProcessType` set to `Interactive` (see
+[Start at login](#start-at-login)).
 
 ## Performance
 
 Measured in December 2026 with the changes after Zugriff 0.3.0 (ReleaseSafe) on
 a MacBook Pro with M2 Max, macOS 27.2.1 and the built-in display at 120 Hz,
-with 165 apps installed. Every value is the median of 10 to 16 runs. The
-values are from before the palette was drawn with AppKit views and will be
-measured again.
+with 165 apps installed. Every value is the median of 10 to 30 runs unless it
+says otherwise.
 
 **Opening:** the time from the show command (the hot key or `zugriff show`)
 until the first frame with the text cursor reaches the window server. The
@@ -194,35 +196,39 @@ display shows it at its next refresh, at most one frame (8 ms) later.
 
 | Mode | First opening | Later openings |
 | --- | --- | --- |
-| Default (stays loaded) | 10 ms | 8 ms |
-| `--unload-mode window` | 9 ms | 17 ms after an unload |
-| `--unload-mode process` | 89 ms (the palette process starts) | 91 ms after the idle time |
+| Default (stays loaded) | 8 ms | 5 ms |
+| `--unload-mode window` | 8 ms | 14 ms after an unload |
+| `--unload-mode process` | 80 ms (the palette process starts) | 84 ms after the idle time |
 
-The emoji picker takes 22 ms the first time, when it renders its pictures, and
-8 ms after that.
+The emoji picker takes 9 ms the first time and 5 ms after that. When you go back
+and forth between the apps and the emoji, each opening takes 7 ms.
 
 **Memory:** `phys_footprint` as reported by `footprint`, the value that
 Activity Monitor shows as *Memory*.
 
 | Mode | Idle, not opened yet | Open | Idle after use |
 | --- | --- | --- | --- |
-| Default | 25 MB | 45 MB | 40 MB |
-| `--unload-mode window` | as default | 45 MB | 26–31 MB after an unload |
-| `--unload-mode process` | 9 MB (daemon) | 11 MB daemon + 45 MB palette | 11 MB (daemon) |
+| Default | 18 MB | 23 MB | 19 MB |
+| `--unload-mode window` | as default | 23 MB | 19 MB after an unload |
+| `--unload-mode process` | 8 MB (daemon) | 10 MB daemon + 21 MB palette | 10 MB (daemon) |
 
-With the emoji picker open it is 51 MB; the first picker of a process takes
-64 MB until it closes.
+The emoji picker takes no more than the app list. About two seconds after the
+palette closes, macOS stops counting the 4 MB of its pictures: it may take that
+memory back, and the palette draws them again if it did.
 
 An open palette holds AppKit, the panel and what the views draw into. The
 `process` mode frees all of it and pays for that with the start of a new
 process at the next hot key.
 
+**CPU:** about 20 ms for opening and closing the palette once, and nothing
+measurable while it is open and waits for a key (median of 5 runs).
+
 **Under load:** the main thread, which takes the hot key and draws the
 palette, runs at the quality of service for user interaction, as the main
 thread of an app does. A launch agent would otherwise get the default level,
-the same as a compiler. Measured with Zugriff 0.3.0 and 24 busy loops at the
-default level on the 12 cores, from the show command until the panel has the
-keyboard (median of 32):
+the same as a compiler. Measured with Zugriff 0.3.0, before the palette was
+drawn with AppKit views, and 24 busy loops at the default level on the 12
+cores, from the show command until the panel has the keyboard (median of 32):
 
 | Show | Default level | User interaction |
 | --- | --- | --- |
@@ -234,9 +240,12 @@ than under load, probably because idle cores run at a lower clock.
 
 **Start:** the panel and the hot keys come first; the app scan, the icons and
 the emoji preferences load in the background after that. The palette is ready
-for the hot key 125–140 ms after launch.
+for the hot key about 105 ms after launch. The first start of a newly copied
+binary takes 100 to 150 ms longer. After the first app list, the hidden palette
+draws itself once and gets the first emoji ready, so the first opening does not
+wait for them.
 
-**Size:** 2.7 MB for the ReleaseSafe binary (arm64), including the emoji table
+**Size:** 1.8 MB for the ReleaseSafe binary (arm64), including the emoji table
 with German and English names and every text in both languages.
 
 ## Install
@@ -420,7 +429,7 @@ Rust version:
 - Interface: AppKit views (`src/ui/appkit/`) instead of GPUI's.
 - Emoji with the mouse: right-click and long press open the skin tones.
 - Languages: English and German; the Rust version speaks German only.
-- Size: 2.7 MB instead of about 12 MB.
+- Size: 1.8 MB instead of about 12 MB.
 - Apple Intelligence: `src/mac/intelligence.zig` replaces seven private AppKit
   methods with empty ones before the start, and only when their signature is
   the expected one.
