@@ -324,6 +324,65 @@ test "a colon opens the emoji picker and leaves the field" {
     try testing.expect(try o.hasText("Hilfe"));
 }
 
+/// The header as the next frame draws it. The caller frees it.
+fn headerPixels(f: *Fixture) ![]u8 {
+    var picture = try f.o.frame();
+    defer picture.deinit();
+    const bytes = picture.data() orelse return error.NoBitmap;
+    const rows = theme.header_height * offscreen.scale;
+    const copy = try testing.allocator.dupe(u8, bytes[0 .. rows * offscreen.pixels_wide * 4]);
+    return copy;
+}
+
+test "the field being edited asks for what its screen searches" {
+    var f: Fixture = undefined;
+    try f.init(&.{"Zed"});
+    defer f.deinit();
+    const p = &f.t.palette;
+    const o = &f.o;
+    o.panel.prepare();
+    // Nothing was typed yet: AppKit's editor takes either one over.
+    const asks_apps = try headerPixels(&f);
+    defer testing.allocator.free(asks_apps);
+    try p.showEmoji();
+    const asks_emoji = try headerPixels(&f);
+    defer testing.allocator.free(asks_emoji);
+    try testing.expect(!std.mem.eql(u8, asks_apps, asks_emoji));
+
+    const Way = enum { shown_over_text, colon, query_over_text };
+    for (std.enums.values(Way)) |way| {
+        try p.reset();
+        o.view.sync();
+        const back = try headerPixels(&f);
+        defer testing.allocator.free(back);
+        try testing.expectEqualSlices(u8, asks_apps, back);
+        switch (way) {
+            // The emoji hot key while the last search is still in the field.
+            .shown_over_text => {
+                o.typeText("zed");
+                try p.showEmoji();
+            },
+            .colon => o.typeText(":"),
+            // The text of the new screen hides its placeholder until it goes.
+            .query_over_text => {
+                try p.setQuery(":herz");
+                o.view.sync();
+                try f.expectQuery("herz");
+                for (0..4) |_| o.key(.backspace, .{});
+            },
+        }
+        o.view.sync();
+        try f.expectQuery("");
+        try testing.expect(p.showingEmoji() and o.view.header.isEditing());
+        const now = try headerPixels(&f);
+        defer testing.allocator.free(now);
+        try testing.expectEqualSlices(u8, asks_emoji, now);
+    }
+    // What was deleted before the placeholder came can still be taken back.
+    o.chord('z', .{ .cmd = true });
+    try f.expectQuery("herz");
+}
+
 test "a pasted block goes with the first edit of its preview" {
     var f: Fixture = undefined;
     try f.init(&.{});

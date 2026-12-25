@@ -18,6 +18,9 @@ The palette opens before any content work; this is not negotiable.
 - Once the hot keys and the socket are there, `Panel.prepare` has AppKit load its text input
   (about 40 ms), so the first show does not pay for it. Not in the UI process below: it shows
   at once.
+- After the first app list, `Panel.warmUp` draws what the first show and the first emoji picker
+  would otherwise make the system load, once per process. It runs in pieces of a few milliseconds
+  and only while the palette is hidden, never before the hot keys and never in the UI process.
 - The one exception is opt-in: with `run --unload-after <s>` the hidden panel is closed after
   that long and the next show makes it again (about 40 ms more), or with `--unload-mode process`
   a daemon (`src/daemon.zig`) keeps only the hot keys and the socket and starts the palette as

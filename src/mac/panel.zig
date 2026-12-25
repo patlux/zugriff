@@ -6,11 +6,14 @@
 //! front. The app in front stays active and keeps its look: the panel takes
 //! the keyboard without activating Zugriff, and hides when it loses it.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const objc = @import("objc.zig");
+const Bitmap = @import("bitmap.zig").Bitmap;
 const Palette = @import("../ui/palette.zig").Palette;
 const PaletteView = @import("../ui/appkit/palette_view.zig").PaletteView;
 const palette_view = @import("../ui/appkit/palette_view.zig");
+const warm_up = @import("../ui/appkit/warm_up.zig");
 const Object = objc.Object;
 
 const log = std.log.scoped(.zugriff);
@@ -31,6 +34,11 @@ const collection_behavior: objc.NSUInteger = (1 << 0) | (1 << 8) | (1 << 3) | (1
 const material_hud_window: objc.NSInteger = 13;
 const blending_behind_window: objc.NSInteger = 0;
 const state_active: objc.NSInteger = 1;
+/// `NSImageResizingModeStretch`: arm64 has the numbers of iOS, x86_64 has the
+/// two the other way round (`NSImage.h`).
+const resizing_stretch: objc.NSInteger = if (builtin.cpu.arch == .aarch64) 1 else 0;
+/// Pixels per point of the screens there are.
+const mask_scales = [_]objc.CGFloat{ 1, 2 };
 
 const no_object: ?Object = null;
 
@@ -109,6 +117,13 @@ pub const Panel = struct {
         const pool = objc.Pool.push();
         defer pool.pop();
         p.view.header.show();
+    }
+
+    /// Does the piece `step` of what drawing for the first time costs, see
+    /// `warm_up.zig`. For a hidden panel, after `prepare`; false after the
+    /// last piece.
+    pub fn warmUp(p: *Panel, step: usize) bool {
+        return warm_up.warmUp(p.view, step);
     }
 
     /// Centres the panel on the screen with the pointer, puts it in front
@@ -208,6 +223,46 @@ fn makeWindow() Object {
     return window;
 }
 
+/// The round corners as the blur wants them: a small image whose middle AppKit
+/// stretches over the panel. The caller owns it.
+fn makeMask() ?Object {
+    const side = 2 * corner_radius + 1;
+    const all: objc.CGRect = .{ .size = .{ .width = side, .height = side } };
+    const mask = objc.msg(Object, objc.alloc("NSImage"), "initWithSize:", .{all.size});
+    // Pixels for each kind of screen: AppKit stretches those it finds as if
+    // they were the screen's, and corners twice as large leave a gap.
+    for (mask_scales) |scale| {
+        const picture = roundedPicture(all, scale) orelse {
+            objc.release(mask);
+            return null;
+        };
+        defer objc.release(picture);
+        objc.msg(void, mask, "addRepresentation:", .{picture});
+    }
+    const insets: objc.NSEdgeInsets = .{
+        .top = corner_radius,
+        .left = corner_radius,
+        .bottom = corner_radius,
+        .right = corner_radius,
+    };
+    objc.msg(void, mask, "setCapInsets:", .{insets});
+    objc.msg(void, mask, "setResizingMode:", .{resizing_stretch});
+    return mask;
+}
+
+/// `all` with round corners, black.
+fn roundedPicture(all: objc.CGRect, scale: objc.CGFloat) ?Object {
+    var bitmap = Bitmap.init(all.size, scale) orelse return null;
+    defer bitmap.deinit();
+    bitmap.begin();
+    defer bitmap.end();
+    objc.msg(void, objc.msg(Object, objc.class("NSColor"), "blackColor", .{}), "set", .{});
+    const rounded = "bezierPathWithRoundedRect:xRadius:yRadius:";
+    const path = objc.msg(Object, objc.class("NSBezierPath"), rounded, .{ all, corner_radius, corner_radius });
+    objc.msg(void, path, "fill", .{});
+    return bitmap.picture();
+}
+
 /// The system's blur behind the panel, with round corners. The caller owns it.
 fn makeBackdrop() Object {
     const rect: objc.CGRect = .{ .size = .{ .width = width, .height = height } };
@@ -216,6 +271,12 @@ fn makeBackdrop() Object {
     objc.msg(void, effect, "setBlendingMode:", .{blending_behind_window});
     // The panel never activates the app, and an inactive effect view does not blur.
     objc.msg(void, effect, "setState:", .{state_active});
+    // Shapes the blur and with it the window's shadow, which a layer's
+    // corners do not. The views on top of it need those.
+    if (makeMask()) |mask| {
+        defer objc.release(mask);
+        objc.msg(void, effect, "setMaskImage:", .{mask});
+    }
     objc.msg(void, effect, "setWantsLayer:", .{objc.YES});
     if (objc.msg(?Object, effect, "layer", .{})) |layer| {
         objc.msg(void, layer, "setCornerRadius:", .{corner_radius});
@@ -294,6 +355,7 @@ fn centerOnPointerScreen(window: Object) void {
 }
 
 const testing = std.testing;
+const alphaAt = @import("bitmap.zig").alphaAt;
 const App = @import("app.zig").App;
 const TestPalette = @import("../ui/palette.zig").TestPalette;
 
@@ -367,6 +429,37 @@ test "the panel takes the keyboard without being a window of the app" {
     try testing.expectEqual(content, objc.msg(Object, f.panel.view.root, "superview", .{}));
     const layer = objc.msg(Object, content, "layer", .{});
     try testing.expectEqual(corner_radius, objc.msg(objc.CGFloat, layer, "cornerRadius", .{}));
+}
+
+test "the shadow follows the round corners: the blur has a mask that stretches" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    defer f.panel.close();
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    const content = objc.msg(Object, f.panel.window, "contentView", .{});
+    const mask = objc.msg(?Object, content, "maskImage", .{}) orelse return error.NoMask;
+    const r = corner_radius;
+    const insets: objc.NSEdgeInsets = .{ .top = r, .left = r, .bottom = r, .right = r };
+    try testing.expectEqual(insets, objc.msg(objc.NSEdgeInsets, mask, "capInsets", .{}));
+    try testing.expectEqual(resizing_stretch, objc.msg(objc.NSInteger, mask, "resizingMode", .{}));
+    const side = 2 * r + 1;
+    try testing.expectEqual(objc.CGSize{ .width = side, .height = side }, objc.msg(objc.CGSize, mask, "size", .{}));
+    const pictures = objc.msg(Object, mask, "representations", .{});
+    try testing.expectEqual(mask_scales.len, objc.msg(objc.NSUInteger, pictures, "count", .{}));
+    for (mask_scales, 0..) |scale, i| {
+        const picture = objc.msg(Object, pictures, "objectAtIndex:", .{i});
+        const wide = objc.msg(objc.NSInteger, picture, "pixelsWide", .{});
+        try testing.expectEqual(@as(objc.NSInteger, @trunc(side * scale)), wide);
+        // Clear in the corners, opaque at the edges and in the middle.
+        const last = wide - 1;
+        const middle = @divTrunc(last, 2);
+        for ([_][2]objc.NSInteger{ .{ 0, 0 }, .{ last, 0 }, .{ 0, last }, .{ last, last } }) |at|
+            try testing.expectEqual(@as(f64, 0), alphaAt(picture, at[0], at[1]));
+        for ([_][2]objc.NSInteger{ .{ middle, 0 }, .{ 0, middle }, .{ middle, middle }, .{ last, middle } }) |at|
+            try testing.expectEqual(@as(f64, 1), alphaAt(picture, at[0], at[1]));
+    }
 }
 
 test "the search field gets our field editor, others get AppKit's" {

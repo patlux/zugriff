@@ -76,6 +76,8 @@ pub const Header = struct {
     /// The query's generation the field shows; null shows it again.
     shown: ?u64 = null,
     placeholder: []const u8 = "",
+    /// Whether the editor has the placeholder too (`syncPlaceholder`).
+    placeholder_handed_on: bool = false,
     /// The field is being changed from here, not by the user.
     syncing: bool = false,
     /// The modifiers of the key the text input is working on.
@@ -113,8 +115,8 @@ pub const Header = struct {
     pub fn sync(h: *Header) void {
         const l = h.layout(h.owner.scratch());
         h.placeField(l);
-        h.syncPlaceholder();
         h.syncField();
+        h.syncPlaceholder();
         draw_mod.redraw(h.view);
     }
 
@@ -147,6 +149,12 @@ pub const Header = struct {
         return h.isEditing() and objc.msg(objc.BOOL, h.editor, "hasMarkedText", .{});
     }
 
+    /// Also of text an input method has not finished.
+    fn editorIsEmpty(h: *const Header) bool {
+        const text = objc.msg(?Object, h.editor, "string", .{}) orelse return true;
+        return objc.msg(objc.NSUInteger, text, "length", .{}) == 0;
+    }
+
     // The field.
 
     fn placeField(h: *Header, l: Layout) void {
@@ -163,17 +171,26 @@ pub const Header = struct {
         draw_mod.setFrame(h.field, rect(l.field_x - cell_inset, y, w, cell_height));
     }
 
+    /// While the field is being edited, its editor draws the placeholder.
+    /// AppKit hands a new one on to it only while the editor is empty, and
+    /// never one the field has already. So one that came while there was a
+    /// text is taken back and set again as soon as that is gone.
     fn syncPlaceholder(h: *Header) void {
         const str = h.owner.p.placeholder;
-        if (h.placeholder.ptr == str.ptr and h.placeholder.len == str.len) return;
+        const is_new = h.placeholder.ptr != str.ptr or h.placeholder.len != str.len;
+        const takes_it = h.isEditing() and h.editorIsEmpty();
+        if (!is_new and (h.placeholder_handed_on or !takes_it)) return;
         h.placeholder = str;
+        h.placeholder_handed_on = takes_it;
+        const set = "setPlaceholderAttributedString:";
+        if (!is_new) objc.msg(void, h.field, set, .{@as(?Object, null)});
         const attributes = h.owner.style.attributesOf(.regular_18, .placeholder, .left);
         const text = objc.nsString(str);
         const styled = objc.msg(Object, objc.alloc("NSAttributedString"), "initWithString:attributes:", .{
             text, attributes,
         });
         defer objc.release(styled);
-        objc.msg(void, h.field, "setPlaceholderAttributedString:", .{styled});
+        objc.msg(void, h.field, set, .{styled});
         // While it is being edited, the field does not do this by itself.
         draw_mod.redraw(h.field);
         objc.msg(void, h.field, "setAccessibilityLabel:", .{text});
@@ -190,6 +207,8 @@ pub const Header = struct {
         objc.msg(void, h.field, "setStringValue:", .{objc.nsString(text)});
         if (q.focused and !h.isEditing()) if (h.window()) |w| {
             _ = objc.msg(objc.BOOL, w, "makeFirstResponder:", .{h.field});
+            // The editor starts with the field's placeholder.
+            h.placeholder_handed_on = h.isEditing() and h.editorIsEmpty();
         };
         if (!h.isEditing()) return;
         // The input method's text is gone with the old query.

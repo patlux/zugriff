@@ -115,3 +115,33 @@ test "a right-click on an emoji without skin tones only selects it" {
     try testing.expectEqual(@as(usize, 1), h.fake.beeps);
     try testing.expectEqual(@as(usize, 0), h.fake.output().len);
 }
+
+fn has(glyphs: []const []const u8, glyph: []const u8) bool {
+    return for (glyphs) |g| {
+        if (std.mem.eql(u8, g, glyph)) break true;
+    } else false;
+}
+
+test "the glyphs to get ready are those the picker opens with" {
+    var h: Harness = undefined;
+    try h.init(&.{});
+    defer h.deinit();
+    var used: core.emoji.Prefs = .{ .tone = core.emoji.Tone.fromIndex(3).? };
+    for ([_][]const u8{ "🚀", "❤️", "👋🏽" }) |glyph| used.record(glyph);
+    for ([_]core.emoji.Prefs{ .{}, used }) |prefs| {
+        try h.palette.setEmojiPrefs(prefs);
+        try openPicker(&h, "");
+        const k = &h.palette.emoji;
+        var buf: [emoji_view.opening_max][]const u8 = undefined;
+        const glyphs = emoji_view.openingGlyphs(&k.prefs, &buf);
+        const in_view = objc.msg(objc.CGRect, h.o.view.emoji.cells.view, "visibleRect", .{});
+        var seen: usize = 0;
+        for (k.cells.items, 0..) |cell, i| {
+            if (emoji_view.cellRect(k, i).?.y >= in_view.size.height) break;
+            try testing.expect(has(glyphs, cell.glyph));
+            seen += 1;
+        }
+        try testing.expect(seen > 3 * emoji_view.columns);
+        for (k.sections.items) |s| try testing.expect(has(glyphs, s.section.icon()));
+    }
+}

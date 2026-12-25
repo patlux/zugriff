@@ -52,6 +52,8 @@ pub const Elements = struct {
         objc.msg(void, element, "setAccessibilityRole:", .{constant("NSAccessibilityButtonRole")});
         objc.msg(void, element, "setAccessibilityLabel:", .{objc.nsString(label)});
         objc.msg(void, element, "setAccessibilitySelected:", .{selected});
+        // Without it, assistive apps find no press to do.
+        objc.msg(void, element, "setAccessibilityEnabled:", .{objc.YES});
         e.addAt(element, place);
     }
 
@@ -176,6 +178,11 @@ test "a row names itself, its place and whether it is selected" {
         objc.fromNSString(objc.msg(?Object, first, "accessibilityLabel", .{})),
     );
     try testing.expect(objc.msg(objc.BOOL, first, "isAccessibilitySelected", .{}));
+    // Assistive apps offer a press only on what is enabled.
+    for (0..2) |i| {
+        const row = objc.msg(Object, rows.list, "objectAtIndex:", .{i});
+        try testing.expect(objc.msg(objc.BOOL, row, "isAccessibilityEnabled", .{}));
+    }
     try testing.expectEqual(view, objc.msg(Object, first, "accessibilityParent", .{}));
     try testing.expectEqual(@as(f64, 44), objc.msg(Rect, first, "accessibilityFrame", .{}).size.height);
     // Without a window there is nothing to press and nobody to tell.

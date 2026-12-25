@@ -335,6 +335,36 @@ pub const Picker = struct {
     }
 };
 
+/// Rows of cells in view when the picker opens.
+const opening_rows = 5;
+/// The most `openingGlyphs` gives: those rows and an icon per section.
+pub const opening_max = opening_rows * columns + 1 + Group.all.len;
+
+/// The emoji on screen when the picker opens without a query: the sections'
+/// icons, the recent ones and the first of the groups. For a view that gets
+/// them ready before that; they are static data.
+pub fn openingGlyphs(prefs: *const emoji.Prefs, buf: *[opening_max][]const u8) []const []const u8 {
+    var list: std.ArrayList([]const u8) = .initBuffer(buf);
+    if (prefs.recent_len > 0) list.appendAssumeCapacity(Section.icon(.recent));
+    for (Group.all) |group| list.appendAssumeCapacity(group.icon());
+    var left: usize = opening_rows * columns;
+    for (prefs.recentSlice()) |glyph| {
+        list.appendAssumeCapacity(glyph);
+        left -= 1;
+    }
+    for (Group.all) |group| for (0..emoji.table_len) |i| {
+        if (emoji.groupOf(i) != group) continue;
+        if (left == 0) return list.items;
+        list.appendAssumeCapacity(emoji.get(i).withTone(prefs.tone));
+        left -= 1;
+    };
+    return list.items;
+}
+
+comptime {
+    if (emoji.recent_limit > opening_rows * columns) @compileError("the recent emoji fill more than the first rows");
+}
+
 /// The search in a query: without the colons around it.
 fn searchOf(query: []const u8) []const u8 {
     return std.mem.trim(u8, std.mem.trim(u8, core.text.trim(query), ":"), " ");

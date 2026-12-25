@@ -68,6 +68,8 @@ const restore_delay_ms = 600;
 /// the blocking work below one frame, so the palette keeps reacting.
 const icons_per_batch = 6;
 const icon_batch_pause_ms = 2;
+/// Between two pieces of the warm-up, for keys and hot keys that came.
+const warm_up_pause_ms = 2;
 /// Icon cache files older than this that no installed app shows are removed
 /// after the first scan.
 const icon_max_age_s = 30 * 24 * 60 * 60;
@@ -119,6 +121,11 @@ pub const Agent = struct {
     /// Icon cache files AppKit could not render, owned. The name holds the
     /// bundle and when it was modified, so an updated app is tried again.
     icon_failures: std.StringHashMapUnmanaged(void) = .empty,
+    /// The next piece of `Panel.warmUp`; null when all are done, or when
+    /// nothing is to be warmed up.
+    warm_up_step: ?usize = null,
+    /// Whether that piece is on its way.
+    warming_up: bool = false,
     scanner: app_scan.Scanner(apps.List) = undefined,
     scanning: bool = false,
     /// The scan thread's: what the last scan read, to skip the next one
@@ -182,7 +189,11 @@ pub const Agent = struct {
         try agent.server.?.spawn();
         // Reachable now: AppKit loads its text input here, so the first show
         // need not. A UI process shows at once, which does the same.
-        if (settings.then == null) made.prepare();
+        if (settings.then == null) {
+            made.prepare();
+            // Begins once the first app list is in.
+            agent.warm_up_step = 0;
+        }
         // Content next, off the main thread.
         agent.watcher = .init(gpa);
         agent.scanner = .{ .ctx = agent, .scan = scan, .deliver = delivered };
@@ -295,6 +306,27 @@ pub const Agent = struct {
         a.panel = null;
         p.close();
         log.info("Palette entladen; der nächste Aufruf legt sie neu an", .{});
+    }
+
+    /// Goes on with what the first show and the first emoji picker would
+    /// wait for, a piece at a time and only while the palette is hidden.
+    /// Once per process: a panel made after an unload finds it done.
+    fn warmUpSoon(a: *Agent) void {
+        if (a.warm_up_step == null or a.warming_up) return;
+        a.warming_up = true;
+        App.after(warm_up_pause_ms, a, warmUp);
+    }
+
+    fn warmUp(ctx: ?*anyopaque) callconv(.c) void {
+        const a: *Agent = @ptrCast(@alignCast(ctx.?));
+        a.warming_up = false;
+        const step = a.warm_up_step orelse return;
+        // The close goes on with it.
+        if (a.visible) return;
+        const p = a.panel orelse return;
+        a.warm_up_step = if (p.warmUp(step)) step + 1 else null;
+        if (a.warm_up_step == null) log.info("Zeichnen vorgewärmt", .{});
+        a.warmUpSoon();
     }
 
     fn takeTypedAhead(a: *Agent, socket: []const u8) void {
@@ -467,6 +499,7 @@ pub const Agent = struct {
         a.visible = false;
         a.palette.closed(nowMs(a)) catch |e| log.warn("Schließen: {t}", .{e});
         a.scheduleUnload();
+        a.warmUpSoon();
     }
 
     /// The panel has the keyboard, or lost it (a click elsewhere) and has
@@ -653,6 +686,7 @@ pub const Agent = struct {
                 a.playTyped(held[0..n]);
             }
             log.info("installierte Apps geladen: {d}, ohne Icon {d}", .{ list.items.len, missing.len });
+            a.warmUpSoon();
         } else if (changed) {
             log.info("App-Liste aktualisiert: {d}, ohne Icon {d}", .{ list.items.len, missing.len });
         } else return;
@@ -873,11 +907,50 @@ const Fixture = struct {
         f.app.stopping = false;
     }
 
+    /// Runs the loop for `ms`.
+    fn wait(f: *Fixture, ms: u64) void {
+        App.after(ms, f.app, quit);
+        f.app.run();
+        f.app.stopping = false;
+    }
+
     fn quit(ctx: ?*anyopaque) callconv(.c) void {
         const app: *App = @ptrCast(@alignCast(ctx.?));
         app.quit();
     }
 };
+
+test "the warm-up waits for a hidden palette and is done once" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = &f.agent;
+    _ = try a.openPanel();
+    // Not wanted, as in a UI process.
+    a.warmUpSoon();
+    try testing.expect(!a.warming_up);
+    // Shown before it began: the close goes on with it.
+    a.warm_up_step = 0;
+    a.visible = true;
+    a.warmUpSoon();
+    f.wait(20);
+    try testing.expect(a.warm_up_step == 0 and !a.warming_up);
+    a.wentAway("Test");
+    for (0..200) |_| {
+        if (a.warm_up_step == null) break;
+        f.wait(10);
+    }
+    try testing.expect(a.warm_up_step == null and !a.warming_up);
+    a.visible = true;
+    a.wentAway("Test");
+    try testing.expect(!a.warming_up);
+    // Unloaded in the middle: nothing to draw with until the next show.
+    a.warm_up_step = 1;
+    a.warmUpSoon();
+    Agent.unloadIfIdle(a);
+    f.wait(20);
+    try testing.expect(a.panel == null and a.warm_up_step == 1 and !a.warming_up);
+}
 
 test "an unloaded panel is freed and the next show makes a new one" {
     var f: Fixture = undefined;

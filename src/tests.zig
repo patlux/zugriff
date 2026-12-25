@@ -17,6 +17,7 @@ test {
     _ = @import("help_seen.zig");
     _ = @import("mac/objc.zig");
     _ = @import("mac/app.zig");
+    _ = @import("mac/bitmap.zig");
     _ = @import("mac/clipboard.zig");
     _ = @import("mac/apps.zig");
     _ = @import("mac/plist.zig");
@@ -48,6 +49,7 @@ test {
     _ = @import("ui/appkit/footer.zig");
     _ = @import("ui/appkit/a11y.zig");
     _ = @import("ui/appkit/palette_view.zig");
+    _ = @import("ui/appkit/warm_up.zig");
     _ = @import("ui/appkit/offscreen.zig");
     _ = @import("messages.zig");
     _ = @import("agent.zig");
