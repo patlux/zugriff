@@ -183,7 +183,7 @@ Also start the agent with `ProcessType` set to `Interactive` (see
 
 ## Performance
 
-Measured in December 2026 with the changes after Zugriff 0.3.0 (ReleaseSafe) on
+Measured in December 2026 with Zugriff 0.4.0 (ReleaseSafe) on
 a MacBook Pro with M2 Max, macOS 27.2.1 and the built-in display at 120 Hz,
 with 165 apps installed. Every value is the median of 10 to 30 runs unless it
 says otherwise.
