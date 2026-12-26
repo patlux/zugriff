@@ -3,6 +3,25 @@
 Versions follow SemVer. Entries come from the Markdown changesets in `.changeset/`.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the local release workflow.
 
+## 0.4.0 - 2026-12-26
+
+### Added
+
+- A pasted path opens even when it is escaped for the shell (`Application\ Support`), in quotes or a `file://` URL, as Terminal, screenshot tools and many apps copy it.
+
+### Changed
+
+- On a busy Mac the palette opens without waiting behind other work: its main thread runs at the quality of service for user interaction, as an app's main thread does.
+- A show no longer reads every installed app again. The palette asks the file system whether an app folder, a bundle or its Info.plist changed (1–3 ms in the background instead of 20–30 ms for 165 apps) and scans only then; the main thread is not woken for an unchanged list. A scan reads the Info.plist files with a reader of its own, three times as fast as through Foundation, which still reads the files that reader is not sure of. The app list keeps where each icon file is instead of every icon's bytes, and a row reads its icon when it comes on screen: about 1.5 MB less memory.
+- Searching takes a fraction of the time, with the same results in the same order: the app search about 3 µs per keystroke instead of 23 µs for 165 apps, the emoji search about 30 µs instead of 1 ms. Both allocate nothing but their result.
+- With `--unload-mode process`, the palette process starts at once: the daemon no longer brings its key catcher to the front first, which took about 20 ms at the first show. Keys typed meanwhile still reach the palette.
+- The palette is drawn with AppKit's own views and text field instead of a toolkit on Metal, and Zugriff has no dependencies left. The binary is half the size (1.8 MB instead of 3.6 MB), a new binary no longer compiles shaders at its first start, and opening takes 5–8 ms (9 ms for the first emoji picker; about 80 ms with `--unload-mode process`). Memory drops to 23 MB while open and 18–19 MB hidden (down from 48–52 MB open and 43 MB hidden; 21 MB instead of 52 MB for the palette process). Assistive apps find the rows and the emoji with their names, and a new selection is announced to VoiceOver. The list of the last calculations scrolls along with the selection, emoji in texts appear in colour, and the scroll bar shows only while a list moves.
+
+### Fixed
+
+- A calculation with a tiny or a long decimal result no longer takes hundreds of megabytes: `(1/3)^100000` took 550 ms and 224 MB for one keystroke and takes 2.5 ms and less than 1 MB, `1/2^100000` 757 MB and now 1.7 MB. The results are the same. The memory of a large calculation goes back with the next query; the agent kept all of it before, for as long as it ran.
+- With `--unload-mode process`, closing the palette now reliably returns keyboard focus to the app in front: the daemon ends its key catcher before the palette panel takes the keyboard.
+
 ## 0.3.0 - 2026-11-22
 
 ### Added
