@@ -41,6 +41,12 @@ pub const Daemon = struct {
     commands_mutex: sync.Mutex = .{},
     commands: std.ArrayList(control.Command) = .empty,
     catcher: Catcher = .{},
+    /// Coordinates the socket thread waiting for `endCatch` on the main thread.
+    catch_mutex: sync.Mutex = .{},
+    catch_cond: sync.Condition = .{},
+    catch_wanted: u64 = 0,
+    catch_done: u64 = 0,
+    stopping: bool = false,
     /// When the catcher came to the front (`nowMs`).
     catch_started_ms: i64 = 0,
 
@@ -87,6 +93,11 @@ pub const Daemon = struct {
     }
 
     fn shutdown(d: *Daemon) void {
+        d.catch_mutex.lock();
+        d.stopping = true;
+        d.catch_mutex.unlock();
+        d.catch_cond.broadcast();
+        d.catcher.deinit();
         if (d.childRunning()) d.forward(.quit) catch |e| log.warn("UI-Prozess nicht beendet: {t}", .{e});
         if (d.server) |*s| s.unlink();
         d.commands.deinit(d.gpa);
@@ -171,21 +182,47 @@ pub const Daemon = struct {
         }
     }
 
-    /// From the socket's thread: the UI process has the keyboard and takes
-    /// the keys typed since the hot key; the catcher goes on the main thread.
+    /// From the socket's thread: the UI process is about to show its panel and
+    /// takes the keys typed since the hot key. The catcher goes first on the
+    /// main thread, while it is still the key window: ordering it out only
+    /// after the UI panel took the keyboard would leave the daemon behind the
+    /// UI panel on the window server's key stack, so closing the palette would
+    /// hand the keyboard back to the daemon instead of the app in front.
     fn typed(ctx: *anyopaque, buf: []u8) []const u8 {
         const d: *Daemon = @ptrCast(@alignCast(ctx));
         const text = d.catcher.take(buf[1 .. buf.len - 1]);
-        App.onMain(d, endCatch);
+        d.endCatchSync();
         log.info("an UI-Prozess übergeben: {d} getippte Bytes", .{text.len});
         buf[0] = '[';
         buf[text.len + 1] = ']';
         return buf[0 .. text.len + 2];
     }
 
+    fn endCatchSync(d: *Daemon) void {
+        d.catch_mutex.lock();
+        if (d.stopping) {
+            d.catch_mutex.unlock();
+            return;
+        }
+        d.catch_wanted += 1;
+        const target = d.catch_wanted;
+        d.catch_mutex.unlock();
+        App.onMain(d, endCatch);
+        d.catch_mutex.lock();
+        while (d.catch_done < target and !d.stopping) d.catch_cond.wait(&d.catch_mutex);
+        d.catch_mutex.unlock();
+    }
+
     fn endCatch(ctx: ?*anyopaque) callconv(.c) void {
         const d: *Daemon = @ptrCast(@alignCast(ctx.?));
+        d.catch_mutex.lock();
+        const wanted = d.catch_wanted;
+        d.catch_mutex.unlock();
         d.catcher.end();
+        d.catch_mutex.lock();
+        d.catch_done = @max(d.catch_done, wanted);
+        d.catch_mutex.unlock();
+        d.catch_cond.broadcast();
     }
 
     fn endStaleCatch(ctx: ?*anyopaque) callconv(.c) void {
@@ -249,4 +286,44 @@ pub const Daemon = struct {
 fn uiSocketPath(a: Allocator, socket: []const u8) ![]const u8 {
     const dir = std.Io.Dir.path.dirname(socket) orelse return error.NoDirectory;
     return a.print("{s}/ui.sock", .{dir});
+}
+
+test "typed waits until the main thread has ended the catcher" {
+    const objc = @import("mac/objc.zig");
+    if (!objc.isMainThread()) return error.SkipZigTest;
+    const app: *App = try .create(std.testing.allocator, .prohibited);
+    defer app.destroy();
+    var d: Daemon = .{
+        .gpa = std.testing.allocator,
+        .io = std.testing.io,
+        .app = app,
+        .settings = .{},
+        .lang = .en,
+        .exe = "",
+        .ui_socket = "",
+    };
+    defer d.catcher.deinit();
+    d.catcher.arm();
+    const Worker = struct {
+        fn run(daemon: *Daemon) void {
+            var buf: [64]u8 = undefined;
+            const answer = Daemon.typed(daemon, &buf);
+            std.debug.assert(std.mem.eql(u8, answer, "[]"));
+            std.debug.assert(daemon.catch_done == 1);
+            App.onMain(daemon, quitApp);
+        }
+        fn quitApp(ctx: ?*anyopaque) callconv(.c) void {
+            const daemon: *Daemon = @ptrCast(@alignCast(ctx.?));
+            daemon.app.quit();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Worker.run, .{&d});
+    app.run();
+    t.join();
+    try std.testing.expectEqual(@as(u64, 1), d.catch_done);
+    try std.testing.expect(!d.catcher.isCatching());
+    // While stopping, `endCatchSync` does not block waiting for a stopped loop.
+    d.stopping = true;
+    d.endCatchSync();
+    try std.testing.expectEqual(@as(u64, 1), d.catch_wanted);
 }

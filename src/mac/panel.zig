@@ -116,10 +116,18 @@ pub const Panel = struct {
     /// M1), and the first show then has that behind it. Call it once the hot
     /// keys are registered; without it, the first show takes longer.
     pub fn prepare(p: *Panel) void {
+        p.prepareInput();
+        p.setTitle();
+    }
+
+    /// Loads AppKit's text input on the hidden panel without setting the
+    /// window title yet (which would load CoreSpotlight before the first
+    /// frame). Used by a UI process before ending the daemon's key catcher,
+    /// so the handoff to `show` takes only a couple of milliseconds.
+    pub fn prepareInput(p: *Panel) void {
         const pool = objc.Pool.push();
         defer pool.pop();
         p.view.header.show();
-        p.setTitle();
     }
 
     /// The name other apps see in the list of windows. AppKit loads Core
@@ -495,8 +503,12 @@ test "the search field gets our field editor, others get AppKit's" {
     try testing.expect(objc.msg(?Object, w, "fieldEditor:forObject:", .{ objc.YES, other }) != editor);
 
     try testing.expect(!header.isEditing());
-    f.panel.prepare();
+    try testing.expect(!f.panel.has_title);
+    f.panel.prepareInput();
     try testing.expect(header.isEditing());
+    try testing.expect(!f.panel.has_title);
+    f.panel.prepare();
+    try testing.expect(f.panel.has_title);
     // The field has set its editor up and left these alone.
     const caret = objc.msg(Object, header.editor, "insertionPointColor", .{});
     try testing.expect(objc.msg(objc.BOOL, caret, "isEqual:", .{f.panel.view.style.color(.accent)}));

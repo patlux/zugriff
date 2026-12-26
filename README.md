@@ -170,8 +170,6 @@ one of two ways (`--unload-mode`):
   and `↵`, `esc`, `⇥`, `↑` and `↓` in the order you pressed them. So you can
   press the hot key, type `saf` and Return before the palette is on screen,
   and Safari opens.
-  Known issue: when the palette closes in this mode, the app in front often gets
-  the keyboard back only after you click into it.
 
 ```sh
 zugriff run --unload-after 60

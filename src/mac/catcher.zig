@@ -102,11 +102,13 @@ pub const Catcher = struct {
     /// were taken meanwhile: the panel would stay in front.
     pub fn front(c: *Catcher) void {
         if (!c.isCatching()) return;
+        const pool = objc.Pool.push();
+        defer pool.pop();
         const p = c.panel orelse c.make();
         objc.msg(void, p, "makeKeyAndOrderFront:", .{@as(?objc.Object, null)});
     }
 
-    /// Any thread: the text typed since `begin`, copied into `out`; the
+    /// Any thread: the text typed since `arm`, copied into `out`; the
     /// catcher keeps no more keys. Call `end` on the main thread after.
     pub fn take(c: *Catcher, out: []u8) []const u8 {
         c.mutex.lock();
@@ -118,12 +120,31 @@ pub const Catcher = struct {
         return out[0..n];
     }
 
-    /// Main thread: the panel goes.
+    /// Main thread: the panel goes, and the window server hears it at once
+    /// so the app in front gets the keyboard back before the UI process takes
+    /// it.
     pub fn end(c: *Catcher) void {
         c.mutex.lock();
         c.catching = false;
         c.mutex.unlock();
-        if (c.panel) |p| objc.msg(void, p, "orderOut:", .{@as(?objc.Object, null)});
+        const p = c.panel orelse return;
+        const pool = objc.Pool.push();
+        defer pool.pop();
+        objc.msg(void, p, "orderOut:", .{@as(?objc.Object, null)});
+        objc.msg(void, objc.class("CATransaction"), "flush", .{});
+    }
+
+    /// Main thread: closes and frees the panel when the daemon exits.
+    pub fn deinit(c: *Catcher) void {
+        c.end();
+        if (c.panel) |p| {
+            const pool = objc.Pool.push();
+            defer pool.pop();
+            objc.setZig(p, null);
+            objc.msg(void, p, "close", .{});
+            objc.release(p);
+        }
+        c.* = undefined;
     }
 
     /// Any thread: the hot key again while the UI process starts: it closes
@@ -196,6 +217,10 @@ pub const Catcher = struct {
         objc.msg(void, p, "setIgnoresMouseEvents:", .{objc.YES});
         objc.msg(void, p, "setReleasedWhenClosed:", .{objc.NO});
         objc.msg(void, p, "setHidesOnDeactivate:", .{objc.NO});
+        objc.msg(void, p, "setFloatingPanel:", .{objc.YES});
+        objc.msg(void, p, "setBecomesKeyOnlyIfNeeded:", .{objc.NO});
+        objc.msg(void, p, "setWorksWhenModal:", .{objc.YES});
+        // `setFloatingPanel:` resets the level to the floating one.
         objc.msg(void, p, "setLevel:", .{@as(objc.NSInteger, 25)}); // NSStatusWindowLevel
         // CanJoinAllSpaces | FullScreenAuxiliary | Transient | IgnoresCycle
         const behavior: objc.NSUInteger = (1 << 0) | (1 << 8) | (1 << 3) | (1 << 6);
@@ -314,4 +339,26 @@ test "a second hot key during the start closes the palette" {
     var it = tokens(c.take(&out));
     try std.testing.expectEqualStrings("h", it.next().?.text);
     try std.testing.expectEqual(Special.escape, it.next().?.key.special);
+}
+
+test "the catcher panel is non-activating, floating and hidden until ordered" {
+    if (!objc.isMainThread()) return error.SkipZigTest;
+    const App = @import("app.zig").App;
+    const app: *App = try .create(std.testing.allocator, .prohibited);
+    defer app.destroy();
+    const pool = objc.Pool.push();
+    defer pool.pop();
+    var c: Catcher = .{};
+    defer c.deinit();
+    const p = c.make();
+    try std.testing.expect(objc.msg(objc.BOOL, p, "canBecomeKeyWindow", .{}));
+    try std.testing.expect(objc.msg(objc.BOOL, p, "isFloatingPanel", .{}));
+    try std.testing.expect(!objc.msg(objc.BOOL, p, "becomesKeyOnlyIfNeeded", .{}));
+    try std.testing.expect(objc.msg(objc.BOOL, p, "worksWhenModal", .{}));
+    try std.testing.expectEqual(@as(objc.NSInteger, 25), objc.msg(objc.NSInteger, p, "level", .{}));
+    try std.testing.expect(!objc.msg(objc.BOOL, p, "isVisible", .{}));
+    c.arm();
+    try std.testing.expect(c.isCatching());
+    c.end();
+    try std.testing.expect(!c.isCatching());
 }

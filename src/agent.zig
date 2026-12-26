@@ -480,6 +480,13 @@ pub const Agent = struct {
             log.info("zeigt {t}: Fenster neu angelegt in {d} µs", .{ view, nowUs() - start_us });
         } else log.info("zeigt {t}", .{view});
         a.show_started_us = start_us;
+        // Load text input while the daemon's key catcher still holds the
+        // keyboard, then take the typed keys and end the catcher right before
+        // this panel takes the keyboard.
+        if (a.daemon_socket) |socket| {
+            p.prepareInput();
+            a.takeTypedAhead(socket);
+        }
         // Before the show, which may lose the keyboard again (`keyChanged`).
         a.visible = true;
         p.show();
@@ -519,9 +526,6 @@ pub const Agent = struct {
             if (a.show_started_us) |t|
                 log.info("Palette vorne mit Tastatur nach {d} ms", .{@divTrunc(nowUs() - t, 1000)});
             a.show_started_us = null;
-            // Keys typed later come here; those before wait at the daemon.
-            // They go into the query before the queued key events run.
-            if (a.daemon_socket) |socket| a.takeTypedAhead(socket);
             return;
         }
         if (a.visible) a.wentAway("Fokus verloren");
